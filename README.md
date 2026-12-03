@@ -187,3 +187,5 @@ If you specifically need a `.dll`, use one of:
 - a host that supports CLAP/LV2 with bridge tools,
 - an older licensed VST2 pipeline,
 - or deploy VST3 and rely on host-native support (recommended).
+
+[Buy me a coffee](https://buymeacoffee.com/dhooksterm)
