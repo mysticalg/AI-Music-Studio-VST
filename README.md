@@ -189,3 +189,5 @@ If you specifically need a `.dll`, use one of:
 - or deploy VST3 and rely on host-native support (recommended).
 
 [Buy me a coffee](https://buymeacoffee.com/dhooksterm)
+
+Donate with crypto — Solana (SOL): `G7UcLGoFL8fMuJk1D2eHBCtX8sLYedLZygg4kmK9Kwuw`
