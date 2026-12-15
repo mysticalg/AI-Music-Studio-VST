@@ -77,6 +77,9 @@ public:
     void auditionPresetNote (int midiNote = 60, float velocity = 0.9f, int durationMs = 420);
     [[nodiscard]] VirusPresetMetadata getVirusPresetMetadata (int presetIndex) const;
 
+    // Only the editor consumes these approximate per-channel peaks.
+    std::atomic<bool> editorMeterActive { false };
+    std::array<std::atomic<float>, 2> editorPeaks {};
     juce::AudioProcessorValueTreeState apvts;
 
 private:
@@ -189,6 +192,8 @@ private:
         bool active = false;
         bool arpControlled = false;
         int midiNote = -1;
+        int stopFade = 0;
+        float lastPitch = -1.0f, pitchHz = 0.0f;
         float currentMidiNote = -1.0f;
         float targetMidiNote = -1.0f;
         float velocity = 0.0f;
@@ -269,6 +274,7 @@ private:
         OscType oscType = OscType::sine;
         int polyphony = 16;
         int unisonVoices = 1;
+        std::array<float, maxUnisonOscillators> ratios {};
         int lfo1Shape = 0;
         int lfo2Shape = 0;
         int lfo3Shape = 0;
@@ -291,6 +297,8 @@ private:
         int fxType = 0;
 
         float masterLevel = 1.0f;
+        bool filterBypassed = false;
+        float padGain = 1.0f, padMotion = 0.08f, padBody = 0.10f, padAir = 0.03f;
         float detune = 0.0f;
         float portamentoTime = 0.0f;
         float fmAmount = 0.0f;
@@ -448,11 +456,24 @@ private:
 
     std::array<VoiceState, maxVoices> voices;
     RenderParameters renderParams;
+    float padOutputGain = -1.0f, bypassBlend = -1.0f;
 
     double currentSampleRate = 44100.0;
     juce::Random random;
-    juce::AudioBuffer<float> loadedSample;
-    int loadedSampleBank = -1;
+    // Prepared off the callback. A note may retain its library while a new bank plays.
+    std::array<juce::AudioBuffer<float>, 6> generatedBanks;
+    std::array<std::shared_ptr<const AcousticSampleLibrary>, 4> acousticBanks;
+    juce::Array<int> arpScratch;
+    RenderParameters baseParams;
+    bool wasPlaying = false;
+    int fadeSamples = 192;
+    std::array<std::array<std::atomic<float>*, 3>, vecPadCount> padControls {};
+    std::array<std::array<std::atomic<float>*, 7>, 6> matrixControls {};
+    std::atomic<float>* cutoffControl = nullptr;
+    std::atomic<bool> cutoffDirty { false };
+    std::atomic<bool> paramsDirty { true };
+    std::atomic<unsigned> parameterEpoch { 0 };
+    const juce::StringArray programNames = presetChoicesForFlavor();
     juce::AudioFormatManager audioFormatManager;
     std::vector<ExternalPadDefinition> externalPads;
     std::array<std::shared_ptr<const ExternalSampleData>, vecPadCount> externalPadSamples {};
@@ -490,6 +511,8 @@ private:
     juce::AudioBuffer<float> delayBuffer;
     juce::AudioBuffer<float> wetScratchBuffer;
     int delayWritePosition = 0;
+    double fxPhase = 0.0, fxPhaseRight = 0.0;
+    double preparedBankRate = 0.0;
     float currentFilterEnvPeak = 0.0f;
     EqSettingsSnapshot cachedEqSettings;
 
@@ -514,8 +537,8 @@ private:
     std::atomic<int> pendingAuditionNote { -1 };
     std::atomic<int> pendingAuditionVelocity { 114 };
     std::atomic<int> pendingAuditionDurationMs { 420 };
-    int currentProgramIndex = 0;
-    bool suppressPresetCallback = false;
+    std::atomic<int> currentProgramIndex { 0 };
+    std::atomic<bool> suppressPresetCallback { false };
     int activeAuditionNote = -1;
     int auditionSamplesRemaining = 0;
     juce::SpinLock pendingPreviewMidiLock;
@@ -678,7 +701,7 @@ private:
     float hypersawSample (float phase, float shape) const;
     float fmOperator (VoiceState& voice, float baseFreq, float amount);
     float lfoValue (int shape, float phase) const;
-    void refreshSampleBank();
+    void prepareSampleBanks();
     void buildGeneratedSampleBank (int bankIndex);
     [[nodiscard]] static juce::StringArray sampleBankChoices();
     [[nodiscard]] static juce::StringArray presetChoicesForFlavor();
