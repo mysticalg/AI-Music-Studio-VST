@@ -1627,10 +1627,14 @@ AdvancedVSTiAudioProcessor::AdvancedVSTiAudioProcessor()
     pendingPreviewMidi.ensureSize (1024);
     audioFormatManager.registerBasicFormats();
     initializeExternalPadLibrary();
+   #if AIMS_INSTRUMENT_FLAVOR == 7
+    sessionVoice = apvts.getRawParameterValue ("SESSIONVOICE");
+   #endif
     if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
     {
         kitSelector = apvts.getRawParameterValue ("VECKIT");
         mixSelector = apvts.getRawParameterValue ("VECCONSOLE");
+        roomSelector = apvts.getRawParameterValue ("VECROOM");
     }
     for (auto* param : getParameters())
         if (auto* identified = dynamic_cast<juce::AudioProcessorParameterWithID*> (param))
@@ -1731,6 +1735,8 @@ bool AdvancedVSTiAudioProcessor::hasLocalMix() const noexcept
 int AdvancedVSTiAudioProcessor::currentKit() const noexcept
 {
     if (kitSelector == nullptr || mixSelector == nullptr) return 0;
+    if (roomSelector != nullptr && roomSelector->load (std::memory_order_relaxed) >= .5f)
+        return liveRoomKit;
     const auto kit = juce::roundToInt (kitSelector->load (std::memory_order_relaxed));
     if (mixSelector->load (std::memory_order_relaxed) >= .5f)
     {
@@ -1742,9 +1748,11 @@ int AdvancedVSTiAudioProcessor::currentKit() const noexcept
 
 void AdvancedVSTiAudioProcessor::selectKit (int kit)
 {
-    if (kit < 0 || kit > localMix || kit == currentKit()) return;
-    setParameterActual ("VECKIT", (float) (kit == consoleKit ? ldStudioKit : kit == localMix ? localKit : kit));
-    setParameterActual ("VECCONSOLE", kit >= consoleKit ? 1.f : 0.f);
+    if (kit < 0 || kit > liveRoomKit || kit == currentKit()) return;
+    // Preserve the eleven normalised values of the original host parameter.
+    setParameterActual ("VECKIT", (float) (kit == liveRoomKit ? 7 : kit == consoleKit ? ldStudioKit : kit == localMix ? localKit : kit));
+    setParameterActual ("VECCONSOLE", kit == consoleKit || kit == localMix ? 1.f : 0.f);
+    setParameterActual ("VECROOM", kit == liveRoomKit ? 1.f : 0.f);
 }
 
 juce::StringArray AdvancedVSTiAudioProcessor::drumKitNames()
@@ -1759,10 +1767,11 @@ const AdvancedVSTiAudioProcessor::PadBank* AdvancedVSTiAudioProcessor::kitAt (in
 {
     if (index == 0 && ! hasMainKit())
         index = lmStudioKit;
-    if (padCatalogue == nullptr || index <= 0 || index > localMix)
+    if (padCatalogue == nullptr || index <= 0 || index > liveRoomKit)
         return nullptr;
+    if (index == liveRoomKit) return &padCatalogue->factory[10];
     if (index == consoleKit || index == localMix)
-        return index == localMix && hasLocalMix() ? &padCatalogue->printed : &padCatalogue->factory.back();
+        return index == localMix && hasLocalMix() ? &padCatalogue->printed : &padCatalogue->factory[9];
     if (index == localKit)
     {
         if (hasLinnKit()) return &padCatalogue->linn;
@@ -1785,6 +1794,7 @@ AdvancedVSTiAudioProcessor::ExternalPadState AdvancedVSTiAudioProcessor::getExte
     if (const auto* machine = kitAt (kit))
     {
         if (kit == consoleKit) state.preset = "Linn Mix";
+        else if (kit == liveRoomKit) state.preset = "Live Room";
         else if (kit == localMix) state.preset = hasLocalMix() ? "Linn Mix / Local" : "Linn Mix fallback";
         else state.preset = drumKitNames()[kit];
         if (kit == 0 && ! hasMainKit()) state.preset = "LM-1 fallback";
@@ -1796,13 +1806,15 @@ AdvancedVSTiAudioProcessor::ExternalPadState AdvancedVSTiAudioProcessor::getExte
             state.sample = "Kit missing";
             return state;
         }
-        const int selected = juce::jlimit (0, (int) sounds.size() - 1,
+        const int offset = kit == liveRoomKit ? 1 : 0;
+        const int last = (int) sounds.size() - 1 + offset;
+        const int selected = juce::jlimit (0, last,
             paramIndex (apvts, linnVariantId (padIndex).toRawUTF8()));
-        const auto& sound = *sounds[(size_t) selected];
+        const auto& sound = *sounds[(size_t) juce::jmax (0, selected - offset)];
         state.title = sound.presetName;
-        state.sample = sound.displayName;
+        state.sample = selected < offset ? "Auto / velocity" : sound.displayName;
         state.canStepLeft = selected > 0;
-        state.canStepRight = selected + 1 < (int) sounds.size();
+        state.canStepRight = selected < last;
         return state;
     }
 
@@ -1842,9 +1854,10 @@ void AdvancedVSTiAudioProcessor::stepExternalPadSample (int padIndex, int delta)
         || ! juce::isPositiveAndBelow (padIndex, static_cast<int> (padCatalogue->pads.size())) || delta == 0)
         return;
 
-    if (const auto* machine = kitAt (currentKit()))
+    const auto kit = currentKit();
+    if (const auto* machine = kitAt (kit))
     {
-        const auto last = (int) (*machine)[(size_t) padIndex].size() - 1;
+        const auto last = (int) (*machine)[(size_t) padIndex].size() - (kit == liveRoomKit ? 0 : 1);
         if (last <= 0) return;
         const auto id = linnVariantId (padIndex);
         const int selected = juce::jlimit (0, last, paramIndex (apvts, id.toRawUTF8()));
@@ -1868,6 +1881,10 @@ void AdvancedVSTiAudioProcessor::stepExternalPadSample (int padIndex, int delta)
 
 void AdvancedVSTiAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
+    roomStrikes = {};
+   #if AIMS_INSTRUMENT_FLAVOR == 7
+    sessionTurns = {};
+   #endif
     padOutputGain = bypassBlend = -1.0f;
     currentSampleRate = sampleRate;
     (void) virusArpPatterns();
@@ -1984,6 +2001,10 @@ void AdvancedVSTiAudioProcessor::releaseResources()
 
 void AdvancedVSTiAudioProcessor::reset()
 {
+    roomStrikes = {};
+   #if AIMS_INSTRUMENT_FLAVOR == 7
+    sessionTurns = {};
+   #endif
     wasPlaying = false;
     resetExpression();
     heldNotes.clearQuick();
@@ -2146,7 +2167,7 @@ juce::String AdvancedVSTiAudioProcessor::externalPadReleaseParameterIdForIndex (
 void AdvancedVSTiAudioProcessor::loadFactoryKits (PadCatalogue& catalog)
 {
    #if AIMS_INSTRUMENT_FLAVOR == 10
-    // All models are generated offline. Decode once per shared catalogue
+    // Models and room recordings are embedded. Decode once per shared catalogue
     // during construction. A strike only latches a pointer to its wave.
     const auto* bank = MutagenMachines::DrumMachines_mtg;
     // Keep upper harmonics when pitching down and prevent foldback when
@@ -2172,7 +2193,7 @@ void AdvancedVSTiAudioProcessor::loadFactoryKits (PadCatalogue& catalog)
     if (stream.readInt() != 0x3147544d) return;
     const int entries = stream.readShort(), waves = stream.readShort();
     const int rate = stream.readInt();
-    if (entries <= 0 || entries > 512 || waves <= 0 || waves > entries || rate != 32000) return;
+    if (entries <= 0 || entries > 640 || waves <= 0 || waves > entries || rate != 32000) return;
     struct Slot { int kit, pad, wave; juce::String title, articulation; };
     std::vector<Slot> slots;
     slots.reserve ((size_t) entries);
@@ -3775,6 +3796,11 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
     voice.fmPhase = 0.0f;
     voice.syncPhase = 0.0f;
     voice.samplePos = 0.0f;
+   #if AIMS_INSTRUMENT_FLAVOR == 7
+    voice.session.start (sessionBank, juce::roundToInt (sessionVoice->load (std::memory_order_relaxed)),
+                         midiNote, velocity, sessionTurns[(size_t) juce::jlimit (0, 127, midiNote)],
+                         renderParams.sampleStart, renderParams.sampleEnd, currentSampleRate);
+   #endif
     voice.noteAge = 0.0f;
     voice.auxPhase = 0.0f;
     voice.toneState = 0.0f;
@@ -3811,7 +3837,21 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
                 const auto& variants = (*machine)[index];
                 if (! variants.empty())
                 {
-                    const int choice = juce::jlimit (0, (int) variants.size() - 1, juce::roundToInt (controls[5]->load()));
+                    int requested = juce::roundToInt (controls[5]->load (std::memory_order_relaxed));
+                    if (selectedKit == liveRoomKit)
+                    {
+                        // Zero follows the player's touch. The other positions
+                        // lock a specific microphone take for sound design.
+                        if (requested > 0) --requested;
+                        else
+                        {
+                            const int layers = (int) variants.size() / 2;
+                            const int layer = layers == 3 ? (velocity < .47f ? 0 : velocity < .81f ? 1 : 2)
+                                                         : (layers == 2 && velocity >= .72f ? 1 : 0);
+                            requested = 2 * layer + (int) (roomStrikes[index][(size_t) layer]++ & 1u);
+                        }
+                    }
+                    const int choice = juce::jlimit (0, (int) variants.size() - 1, requested);
                     voice.externalSample = variants[(size_t) choice];
                 }
             }
@@ -5170,6 +5210,13 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
                              * juce::jlimit (0.0f, 1.0f, (voice.noteAge - 0.05f) * 6.0f);
     float s = 0.0f;
 
+   #if AIMS_INSTRUMENT_FLAVOR == 7
+    if (voice.session.source != nullptr)
+    {
+        s = voice.session.render (sessionBank, baseHz, voice.active);
+    }
+    else
+   #endif
     if (useInstrumentMultisample)
     {
         voice.phase = std::fmod (voice.phase + (baseHz / static_cast<float> (currentSampleRate)), 1.0f);
@@ -5256,10 +5303,15 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::sampler)
     {
-        const auto glue = smoothTowards (s, 0.09f, voice.toneState);
-        const auto body = std::sin (twoPi * voice.subPhase) * 0.08f;
-        s = (s * 0.88f) + (glue * 0.1f) + body;
-        s = softSaturate (s * 1.08f) * 0.95f;
+       #if AIMS_INSTRUMENT_FLAVOR == 7
+        if (voice.session.source == nullptr)
+        {
+            const auto glue = smoothTowards (s, 0.09f, voice.toneState);
+            const auto body = std::sin (twoPi * voice.subPhase) * 0.08f;
+            s = (s * 0.88f) + (glue * 0.1f) + body;
+            s = softSaturate (s * 1.08f) * 0.95f;
+        }
+       #endif
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::piano)
     {
@@ -6717,7 +6769,8 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
         // A new parameter missing in old XML must not inherit the last preset.
         for (const auto* id : { "AUTOMATIONBYPASS", "FILTERBYPASS", "PADGAIN", "PADMOTION", "PADBODY", "PADAIR",
                                 "LOGENV", "OSCTONE", "GLIDEMODE", "MONOENABLE", "PORTAMENTO", "BENDRANGE", "PITCHOFFSET",
-                                "VIBRATE", "VIBDEPTH", "VIBDELAY", "VIBFADE", "WHEELDEPTH", "STACKVOICES", "STACKPHASE" })
+                                "VIBRATE", "VIBDEPTH", "VIBDELAY", "VIBFADE", "WHEELDEPTH", "STACKVOICES", "STACKPHASE",
+                                "SESSIONVOICE" })
             if (auto* param = apvts.getParameter (id))
                 if (! restoredState.getChildWithProperty ("id", id).isValid())
                 {
@@ -6742,6 +6795,7 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
             };
             restoreZero ("VECKIT");
             restoreZero ("VECCONSOLE");
+            restoreZero ("VECROOM");
             // APVTS stores an integer choice. Preserve both the original local
             // switch and the positions of the four early machine models.
             const auto revision = static_cast<int> (restoredState.getProperty ("KIT_REVISION", 1));
@@ -7743,7 +7797,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
                 "Linn " + juce::String (vecPadMidiStart + i) + " Variant", 0, 31, 0));
         }
         params.push_back (std::make_unique<juce::AudioParameterBool> ("VECCONSOLE", "Linn Mix", false));
+        params.push_back (std::make_unique<juce::AudioParameterBool> ("VECROOM", "Live Room", false));
     }
+    if constexpr (buildFlavor() == InstrumentFlavor::sampler)
+        params.push_back (std::make_unique<juce::AudioParameterChoice> ("SESSIONVOICE", "Session Voice",
+            juce::StringArray { "Original", "Finger DI", "Pick DI", "Motor Bass", "Phase Relay", "Muted Wire",
+                                "Analog Horn", "Bow Ensemble", "Prism Lead", "Low Rev" }, 0));
     return { params.begin(), params.end() };
 }
 
@@ -8242,6 +8301,7 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::sampler)
     {
+        setParameterActual ("SESSIONVOICE", 0.0f);
         setParameterActual ("SAMPLEBANK", static_cast<float> (juce::jlimit (0, juce::jmax (0, sampleBankChoices().size() - 1), presetIndex)));
         switch (presetIndex)
         {
@@ -9354,6 +9414,7 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
         }
         setParameterActual ("VECKIT", 0.0f);
         setParameterActual ("VECCONSOLE", 0.0f);
+        setParameterActual ("VECROOM", 0.0f);
     }
     else
     {

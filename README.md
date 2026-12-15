@@ -8,18 +8,22 @@ choose **LinnDrum / Studio** and step through the articulations. The direct
 hits leave space for your own EQ, compression and room. Each pad has its own
 tuning, level, attack, hold and release.
 
-The ten embedded kits contain 429 articulations on MIDI notes 36 through 58.
-They include two LM-1 style kits, two LinnDrum style kits, the console mix,
-Midnight, Detroit, Sunset, Pulse and a soundstage for doors, storms and other
-effects. The included sounds are original synthesis. No hardware ROM, sample
-pack or session recording is needed. Any optional local banks stay on the
-computer where you installed them. Missing local banks use a factory fallback.
+VEC has eleven embedded kits with 541 articulations across notes 36 to 58.
+The first ten use original synthesis, including two LM-1 style kits, two
+LinnDrum style kits, the console mix, Midnight, Detroit, Sunset, Pulse and
+Soundstage. These need no hardware ROM or commercial samples. Live Room
+adds 112 recorded strikes. Use Auto for velocity and alternating takes,
+or lock a single take with the arrows. Local banks stay on your computer.
 
-The checked-in sound bank lets a clean build run without Python. To regenerate
-it, run `python tools/RenderDrumMachines.py` with NumPy and SciPy installed.
-The plug-in decodes the shared bank before playback and latches each sound at
-note-on. Existing kit indices stay in place. In hosts with a generic editor,
-enable **Linn Mix** on **LinnDrum / Studio** for the printed sound.
+In **AI Sampler**, switch **Session** from **Original** to a DI bass,
+synth brass or ensemble. The original Source bank remains available.
+[Session sound guide and credits](tools/Session.md)
+
+Both banks ship with the source. A clean build needs no Python or network
+access for these sounds. The plug-ins prepare shared sample data before
+playback and latch the sound on note-on. Existing kit indices stay in place.
+With a generic editor, enable **Linn Mix** on **LinnDrum / Studio** for the
+printed sound.
 
 ## Instrument controls
 

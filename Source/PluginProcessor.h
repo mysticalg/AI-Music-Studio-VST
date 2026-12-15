@@ -10,6 +10,10 @@
 #define AIMS_INSTRUMENT_FLAVOR 0
 #endif
 
+#if AIMS_INSTRUMENT_FLAVOR == 7
+#include "SessionTones.h"
+#endif
+
 class AdvancedVSTiAudioProcessor final : public juce::AudioProcessor,
                                          private juce::AudioProcessorValueTreeState::Listener,
                                          private juce::AsyncUpdater
@@ -220,6 +224,9 @@ private:
         float fmPhase = 0.0f;
         float syncPhase = 0.0f;
         float samplePos = 0.0f;
+       #if AIMS_INSTRUMENT_FLAVOR == 7
+        SessionTones::Player session;
+       #endif
         float noteAge = 0.0f;
         float auxPhase = 0.0f;
         float toneState = 0.0f;
@@ -485,6 +492,11 @@ private:
     };
 
     std::array<VoiceState, maxVoices> voices;
+   #if AIMS_INSTRUMENT_FLAVOR == 7
+    const SessionTones::Bank& sessionBank = SessionTones::Bank::shared();
+    std::atomic<float>* sessionVoice = nullptr;
+    std::array<unsigned, 128> sessionTurns {};
+   #endif
     RenderParameters renderParams;
     float padOutputGain = -1.0f, bypassBlend = -1.0f;
 
@@ -500,6 +512,9 @@ private:
     std::array<std::array<std::atomic<float>*, 6>, vecPadCount> padControls {};
     std::atomic<float>* kitSelector = nullptr;
     std::atomic<float>* mixSelector = nullptr;
+    std::atomic<float>* roomSelector = nullptr;
+    // Per-pad, per-layer alternation. Only the render thread advances these.
+    std::array<std::array<unsigned, 3>, vecPadCount> roomStrikes {};
     [[nodiscard]] static juce::String linnVariantId (int pad) { return "VECKITVOICE_" + juce::String (pad + 1); }
     std::array<std::array<std::atomic<float>*, 7>, 6> matrixControls {};
     std::atomic<float>* cutoffControl = nullptr;
@@ -511,12 +526,12 @@ private:
     // Keep the virtual machines independent of the main sample selection.
     // Its indices belong to saved projects and must never be re-ordered.
     using PadBank = std::array<std::vector<std::shared_ptr<const ExternalSampleData>>, vecPadCount>;
-    static constexpr int builtInKits = 10;
+    static constexpr int builtInKits = 11;
     static constexpr int lmStudioKit = 2;
     static constexpr int ldStudioKit = 8;
     // Retain the original host's eleven normalised VECKIT values, including
     // 1.0 for the user's kit. The two performance sounds are a separate layer.
-    static constexpr int localKit = 10, consoleKit = 11, localMix = 12;
+    static constexpr int localKit = 10, consoleKit = 11, localMix = 12, liveRoomKit = 13;
     struct PadCatalogue
     {
         struct SampleEntry

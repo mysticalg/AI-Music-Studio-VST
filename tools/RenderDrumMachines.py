@@ -1,9 +1,8 @@
 """Render Mutagen's original drum-machine models for the VEC pad instrument.
 
-Run this tool with numpy and scipy to rebuild the factory sound bank. It reads
-no audio, ROM, analysis trace or sample library. The instruments are voiced
-with damped modes, filtered noise, short delays and synthetic converter colour.
-Their names describe the intended character, not the provenance of the samples.
+Kits 1-10 use damped modes, filtered noise, short delays and synthetic
+converter colour. No ROM or external recordings enter those kits. Kit 11
+uses recorded drums. Run StudioRoom.py --download to cache its CC0 sources.
 """
 from pathlib import Path
 import math
@@ -12,6 +11,7 @@ import struct
 import numpy as np
 from scipy import signal
 from StageVoices import sounds
+from StudioRoom import samples as room
 from SessionDrums import session
 from ConsoleKit import render as console, inputs
 
@@ -391,7 +391,9 @@ def render(path=TARGET):
     # Keep its existing articulation indices stable for old sessions.
     for pad, title, name, strike in inputs(list(models(False))):
         put(8, pad, title, name, strike)
-    assert len(entries) <= 512
+    for pad, title, name, strike in room():
+        put(11, pad, title, name, strike)
+    assert len(entries) <= 640
     bank = struct.pack('<4sHHI', b'MTG1', len(entries), len(audio), 32000) + b''.join(entries+audio)
     path.write_bytes(bank)
     print(f'{len(entries)} articulations, {len(audio)} waves, {len(bank)} bytes')

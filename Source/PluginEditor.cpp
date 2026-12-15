@@ -286,7 +286,9 @@ struct Control : Component
         {
             combo = std::make_unique<ComboBox>();
             combo->setName (title);
-            combo->setTooltip (parameter->getName (60));
+            combo->setTooltip (id == "SESSIONVOICE" ? "Choose a Session voice for new notes, or Original to use the Source bank."
+                : id == "SAMPLEBANK" && p.apvts.getParameter ("SESSIONVOICE") != nullptr
+                ? "Select Original under Session to hear this bank." : parameter->getName (60));
             combo->addItemList (list->choices, 1);
             combo->setScrollWheelEnabled (false);
             addAndMakeVisible (*combo);
@@ -611,6 +613,12 @@ public:
         listen.onClick = [this]
         {
             if (vec || drum) fire (selectedPad);
+            else if (name == "Sampler")
+            {
+                const int voice = roundToInt (p.apvts.getRawParameterValue ("SESSIONVOICE")->load());
+                p.auditionPresetNote (voice == 1 || voice == 2 ? 30 : voice == 3 ? 42 : voice == 4 ? 61 : 60,
+                                      .8f, voice == 9 ? 1650 : 900);
+            }
             else p.auditionPresetNote (name.contains ("Bass") || acid ? 43 : 60, .8f, pad ? 1600 : 900);
         };
         panic.setTooltip ("Stop all active notes on this instrument");
@@ -632,7 +640,7 @@ public:
         {
             buildPads();
             preset.setName ("Drum kit preset");
-            preset.setTooltip ("Choose a modelled kit or return to the main samples. Arrows change the selected pad's articulation.");
+            preset.setTooltip ("Choose a kit. Live Room matches the strike to your velocity and alternates takes. Use the arrows to lock a take.");
             preset.setScrollWheelEnabled (false);
             auto kits = p.drumKitNames();
             if (! p.hasLinnKit()) kits.set (kits.size() - 1, "Local / use Studio");
@@ -641,6 +649,7 @@ public:
             preset.addItem ("Linn Mix", 12);
             if (p.hasLocalMix()) preset.addItem ("Linn Mix / Local", 13);
             else { preset.addItem ("Local / use Linn Mix", 13); preset.setItemEnabled (13, false); }
+            preset.addItem ("Live Room", 14);
             preset.addSeparator();
             preset.addItemList (kits, 1);
             preset.setItemEnabled (1, p.hasMainKit());
@@ -655,6 +664,7 @@ public:
             auto update = [this] (float) { triggerAsyncUpdate(); };
             kitWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECKIT"), update);
             mixWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECCONSOLE"), update);
+            roomWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECROOM"), update);
         }
         else if (drum) buildMachine();
         else
@@ -791,9 +801,10 @@ private:
         const bool acoustic = !name.contains ("Synth") && !acid;
         const bool strings = name == "String Synth";
         tone.row (68);
-        auto& source=tone.group ("",4);
+        auto& source=tone.group ("", name == "Sampler" ? 5 : 4);
         if (acoustic) source.add ("SAMPLEBANK","Source");
         else source.add ("OSCTYPE","Oscillator");
+        if (name == "Sampler") source.add ("SESSIONVOICE","Session",1.12f);
         if (pad || strings) source.add ("OSC2TYPE","Oscillator 2");
         filter (tone.group ("",6));
 
@@ -1482,7 +1493,7 @@ private:
     std::unique_ptr<State::ButtonAttachment> automationAttachment;
     ComboBox preset;
     std::unique_ptr<State::ComboBoxAttachment> presetAttachment;
-    std::unique_ptr<ParameterAttachment> kitWatch, mixWatch;
+    std::unique_ptr<ParameterAttachment> kitWatch, mixWatch, roomWatch;
     OwnedArray<Key> tabs, oscSelect;
     OwnedArray<Page> pages;
     OwnedArray<Pad> pads;

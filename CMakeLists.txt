@@ -59,11 +59,14 @@ if(EXISTS "${AIMS_TR909_IMAGE}")
 endif()
 juce_add_binary_data(AIMusicStudioVirusAssets SOURCES ${AIMS_ASSET_SOURCES} Source/Hardware.png)
 
-# Link the original modelled kits only into VEC. The sound bank is rendered
+# Link the modelled and Live Room kits only into VEC. The sound bank is rendered
 # offline by tools/RenderDrumMachines.py and needs no Python runtime to play.
 juce_add_binary_data(MutagenMachineAssets HEADER_NAME MutagenMachines.h
     NAMESPACE MutagenMachines SOURCES Source/DrumMachines.mtg)
 set_target_properties(MutagenMachineAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+juce_add_binary_data(MutagenSessionAssets HEADER_NAME MutagenSessionBank.h
+    NAMESPACE MutagenSessionBank SOURCES Source/SessionTones.mtg)
+set_target_properties(MutagenSessionAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
 option(AIMS_BUILD_SCREENSHOT_EXPORTERS "Build helper executables that render UI screenshots for the GitHub Pages catalog." OFF)
 
@@ -166,6 +169,7 @@ add_ai_music_vst3(AILeadSynth "AI Lead Synth" ALed 4 com.aimusicstudio.aileadsyn
 add_ai_music_vst3(AIPadSynth "AI Pad Synth" APad 5 com.aimusicstudio.aipadsynth)
 add_ai_music_vst3(AIPluckSynth "AI Pluck Synth" APlk 6 com.aimusicstudio.aiplucksynth)
 add_ai_music_vst3(AISampler "AI Sampler" ASmp 7 com.aimusicstudio.aisampler)
+target_link_libraries(AISampler PRIVATE MutagenSessionAssets)
 add_ai_music_vst3(AI808Machine "AI 808 Machine" A808 8 com.aimusicstudio.ai808machine)
 add_ai_music_vst3(AITB303 "AI TB303" ATB3 9 com.aimusicstudio.aitb303)
 add_ai_music_vst3(AIVEC1DrumPads "AI VEC1 Drum Pads" AVPD 10 com.aimusicstudio.aivec1drumpads)
@@ -187,6 +191,7 @@ if(AIMS_BUILD_SCREENSHOT_EXPORTERS)
   add_ai_music_screenshot_exporter(AIPadSynth "AI Pad Synth" 5)
   add_ai_music_screenshot_exporter(AIPluckSynth "AI Pluck Synth" 6)
   add_ai_music_screenshot_exporter(AISampler "AI Sampler" 7)
+  target_link_libraries(AISamplerScreenshotExporter PRIVATE MutagenSessionAssets)
   add_ai_music_screenshot_exporter(AI808Machine "AI 808 Machine" 8)
   add_ai_music_screenshot_exporter(AITB303 "AI TB303" 9)
   add_ai_music_screenshot_exporter(AIVEC1DrumPads "AI VEC1 Drum Pads" 10)
