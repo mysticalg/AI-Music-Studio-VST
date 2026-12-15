@@ -1169,8 +1169,21 @@ bool nearlyEqual (float a, float b) noexcept
     return std::abs (a - b) <= eqCacheTolerance;
 }
 
+// An oscillator usually advances by less than one turn. Keep the original
+// signed remainder for reverse FM, large sync increments and outliers.
+inline float wrapCycle (float phase) noexcept
+{
+    if (phase >= 0.0f && phase < 2.0f)
+        return phase < 1.0f ? phase : phase - 1.0f;
+
+    return std::fmod (phase, 1.0f);
+}
+
 float shapedEnv (float value, float curve)
 {
+    if (curve == 0.0f)
+        return juce::jlimit (0.0001f, 1.0f, value);
+
     if (curve >= 0.0f)
         return std::pow (juce::jlimit (0.0001f, 1.0f, value), 1.0f + 5.0f * curve);
 
@@ -3836,8 +3849,9 @@ float AdvancedVSTiAudioProcessor::lfoValue (int shape, float phase) const
 float AdvancedVSTiAudioProcessor::fmOperator (VoiceState& voice, float baseFreq, float amount)
 {
     const auto increment = baseFreq / static_cast<float> (currentSampleRate);
-    voice.fmPhase = std::fmod (voice.fmPhase + increment, 1.0f);
-    return std::sin (twoPi * voice.fmPhase) * amount;
+    voice.fmPhase = wrapCycle (voice.fmPhase + increment);
+    // Keep FM phase continuous when the depth is automated back above zero.
+    return amount == 0.0f ? 0.0f : std::sin (twoPi * voice.fmPhase) * amount;
 }
 
 float AdvancedVSTiAudioProcessor::oscSample (VoiceState& voice, float baseFreq, OscType type, float syncAmount, float pulseWidth)
@@ -3851,11 +3865,11 @@ float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& syncPh
     auto increment = baseFreq / static_cast<float> (currentSampleRate);
     const auto clampedPulseWidth = juce::jlimit (0.05f, 0.95f, pulseWidth);
 
-    syncPhase = std::fmod (syncPhase + increment * (1.0f + syncAmount), 1.0f);
+    syncPhase = wrapCycle (syncPhase + increment * (1.0f + syncAmount));
     if (syncPhase < increment)
         phase = 0.0f;
 
-    phase = std::fmod (phase + increment, 1.0f);
+    phase = wrapCycle (phase + increment);
 
     switch (type)
     {
@@ -3921,7 +3935,7 @@ float AdvancedVSTiAudioProcessor::basicOscSample (float& phase, float frequency,
 {
     const auto increment = frequency / static_cast<float> (currentSampleRate);
     const auto clampedPulseWidth = juce::jlimit (0.05f, 0.95f, pulseWidth);
-    phase = std::fmod (phase + increment, 1.0f);
+    phase = wrapCycle (phase + increment);
 
     switch (type)
     {
@@ -4090,12 +4104,12 @@ float AdvancedVSTiAudioProcessor::renderDrumVoiceSample (VoiceState& voice)
     };
     auto advanceSine = [dt] (float& phase, float hz) -> float
     {
-        phase = std::fmod (phase + hz * dt, 1.0f);
+        phase = wrapCycle (phase + hz * dt);
         return std::sin (twoPi * phase);
     };
     auto advanceSquare = [dt] (float& phase, float hz) -> float
     {
-        phase = std::fmod (phase + hz * dt, 1.0f);
+        phase = wrapCycle (phase + hz * dt);
         return phase < 0.5f ? 1.0f : -1.0f;
     };
 
@@ -4107,9 +4121,9 @@ float AdvancedVSTiAudioProcessor::renderDrumVoiceSample (VoiceState& voice)
             {
                 duration = 1.45f;
                 const auto pitch = scaledHz (34.0f + (82.0f + (punch * 26.0f)) * std::exp (-age * (7.5f + kickAttack * 5.0f)));
-                voice.auxPhase = std::fmod (voice.auxPhase + pitch * dt, 1.0f);
+                voice.auxPhase = wrapCycle (voice.auxPhase + pitch * dt);
                 const auto body = std::sin (twoPi * voice.auxPhase) * std::exp (-age * (2.2f + ring * 0.6f));
-                const auto sub = std::sin (twoPi * std::fmod (voice.auxPhase * 0.5f, 1.0f)) * std::exp (-age * 1.8f);
+                const auto sub = std::sin (twoPi * wrapCycle (voice.auxPhase * 0.5f)) * std::exp (-age * 1.8f);
                 const auto beater = noise * (0.03f + punch * 0.06f + kickAttack * 0.06f) * std::exp (-age * 95.0f);
                 output = (body * 0.92f) + (sub * 0.42f) + beater;
                 break;
@@ -4243,9 +4257,9 @@ float AdvancedVSTiAudioProcessor::renderDrumVoiceSample (VoiceState& voice)
             {
                 duration = 1.0f;
                 const auto pitch = scaledHz (46.0f + (126.0f + (punch * 40.0f)) * std::exp (-age * (10.5f + kickAttack * 4.8f)));
-                voice.auxPhase = std::fmod (voice.auxPhase + pitch * dt, 1.0f);
+                voice.auxPhase = wrapCycle (voice.auxPhase + pitch * dt);
                 const auto tone = std::sin (twoPi * voice.auxPhase) * std::exp (-age * (4.7f + ring * 1.3f));
-                const auto thump = std::sin (twoPi * std::fmod (voice.auxPhase * 0.5f, 1.0f)) * 0.22f * std::exp (-age * 3.6f);
+                const auto thump = std::sin (twoPi * wrapCycle (voice.auxPhase * 0.5f)) * 0.22f * std::exp (-age * 3.6f);
                 const auto click = noise * (0.13f + punch * 0.11f + kickAttack * 0.07f) * std::exp (-age * 85.0f);
                 output = tone + thump + click;
                 break;
@@ -4559,8 +4573,22 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         }
     };
 
-    const auto ampEnv = shapedEnv (voice.ampEnv.getNextSample(), params.envCurve);
-    const auto filtEnv = shapedEnv (voice.filterEnv.getNextSample(), params.envCurve);
+    const auto ampInput = voice.ampEnv.getNextSample();
+    const auto filterInput = voice.filterEnv.getNextSample();
+    const bool curveChanged = voice.lastCurve != params.envCurve;
+    if (curveChanged || voice.lastAmpInput != ampInput)
+    {
+        voice.lastAmpInput = ampInput;
+        voice.shapedAmp = shapedEnv (ampInput, params.envCurve);
+    }
+    if (curveChanged || voice.lastFilterInput != filterInput)
+    {
+        voice.lastFilterInput = filterInput;
+        voice.shapedFilter = shapedEnv (filterInput, params.envCurve);
+    }
+    voice.lastCurve = params.envCurve;
+    const auto ampEnv = voice.shapedAmp;
+    const auto filtEnv = voice.shapedFilter;
 
     struct VoiceModulation
     {
@@ -4799,7 +4827,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
 
     if constexpr (buildFlavor() == InstrumentFlavor::bassSynth)
     {
-        voice.auxPhase = std::fmod (voice.auxPhase + (baseHz * 0.5f) / static_cast<float> (currentSampleRate), 1.0f);
+        voice.auxPhase = wrapCycle (voice.auxPhase + (baseHz * 0.5f) / static_cast<float> (currentSampleRate));
         const auto sub = std::sin (twoPi * voice.auxPhase);
         const auto squareSub = voice.auxPhase < 0.5f ? 1.0f : -1.0f;
         s = (s * 0.76f) + (sub * 0.18f) + (squareSub * 0.08f);
@@ -4808,10 +4836,10 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::stringSynth)
     {
-        voice.auxPhase = std::fmod (voice.auxPhase + 0.12f / static_cast<float> (currentSampleRate), 1.0f);
+        voice.auxPhase = wrapCycle (voice.auxPhase + 0.12f / static_cast<float> (currentSampleRate));
         const auto driftA = std::sin (twoPi * voice.auxPhase) * 0.006f;
-        const auto driftB = std::sin (twoPi * std::fmod (voice.auxPhase + 0.31f, 1.0f)) * 0.008f;
-        const auto ensembleA = std::sin (twoPi * std::fmod (voice.phase + driftA, 1.0f));
+        const auto driftB = std::sin (twoPi * wrapCycle (voice.auxPhase + 0.31f)) * 0.008f;
+        const auto ensembleA = std::sin (twoPi * wrapCycle (voice.phase + driftA));
         const auto ensembleB = std::sin (twoPi * std::fmod ((voice.phase * 1.004f) + driftB + 0.17f, 1.0f));
         s = (s * 0.74f) + (ensembleA * 0.14f) + (ensembleB * 0.12f);
         s = smoothTowards (s, 0.04f, voice.toneState);
@@ -4819,7 +4847,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::leadSynth)
     {
-        voice.auxPhase = std::fmod (voice.auxPhase + 4.6f / static_cast<float> (currentSampleRate), 1.0f);
+        voice.auxPhase = wrapCycle (voice.auxPhase + 4.6f / static_cast<float> (currentSampleRate));
         const auto vibrato = std::sin (twoPi * voice.auxPhase) * 0.006f;
         const auto octave = std::sin (twoPi * std::fmod ((voice.phase * 2.0f) + vibrato, 1.0f));
         const auto bite = std::exp (-voice.noteAge * 4.0f);
@@ -4828,11 +4856,11 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::padSynth)
     {
-        voice.auxPhase = std::fmod (voice.auxPhase + params.padMotion / static_cast<float> (currentSampleRate), 1.0f);
+        voice.auxPhase = wrapCycle (voice.auxPhase + params.padMotion / static_cast<float> (currentSampleRate));
         const auto driftA = std::sin (twoPi * voice.auxPhase) * 0.007f;
-        const auto driftB = std::sin (twoPi * std::fmod (voice.auxPhase + 0.31f, 1.0f)) * 0.01f;
-        const auto wideA = std::sin (twoPi * std::fmod (voice.phase + driftA, 1.0f));
-        const auto wideB = std::sin (twoPi * std::fmod ((voice.phase * 0.5f) + driftB + 0.23f, 1.0f));
+        const auto driftB = std::sin (twoPi * wrapCycle (voice.auxPhase + 0.31f)) * 0.01f;
+        const auto wideA = std::sin (twoPi * wrapCycle (voice.phase + driftA));
+        const auto wideB = std::sin (twoPi * wrapCycle ((voice.phase * 0.5f) + driftB + 0.23f));
         s = (s * 0.72f) + (wideA * 0.12f) + (wideB * params.padBody);
         s = smoothTowards (s, params.padAir, voice.toneState);
         s = softSaturate (s * 1.04f) * 0.88f;
@@ -5267,9 +5295,13 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     if constexpr (! isAcousticFlavor())
         gatePass = voice.noteAge < juce::jlimit (0.01f, 8.0f, params.gateLength + voiceMod.gateLength) ? 1.0f : 0.0f;
 
-    const auto gatePhase = params.lfo3EnvMode ? std::fmod (params.rhythmGateRate * voice.noteAge, 1.0f) : lfo3Phase;
-    const auto rg = 0.5f * (1.0f + lfoValue (params.lfo3Shape, gatePhase));
-    const auto rhythmGate = 1.0f - params.rhythmGateDepth + params.rhythmGateDepth * rg;
+    float rhythmGate = 1.0f;
+    if (params.rhythmGateDepth != 0.0f)
+    {
+        const auto gatePhase = params.lfo3EnvMode ? std::fmod (params.rhythmGateRate * voice.noteAge, 1.0f) : lfo3Phase;
+        const auto rg = 0.5f * (1.0f + lfoValue (params.lfo3Shape, gatePhase));
+        rhythmGate = 1.0f - params.rhythmGateDepth + params.rhythmGateDepth * rg;
+    }
 
     if (! voice.ampEnv.isActive())
     {
@@ -5858,9 +5890,9 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         blockHighEqQMod += sampleModSums.highEqQ / static_cast<float> (activeVoicesThisSample);
         blockMasterLevelMod += sampleModSums.masterLevel / static_cast<float> (activeVoicesThisSample);
 
-        lfo1Phase = std::fmod (lfo1Phase + renderParams.lfo1Rate / static_cast<float> (currentSampleRate), 1.0f);
-        lfo2Phase = std::fmod (lfo2Phase + renderParams.lfo2Rate / static_cast<float> (currentSampleRate), 1.0f);
-        lfo3Phase = std::fmod (lfo3Phase + renderParams.rhythmGateRate / static_cast<float> (currentSampleRate), 1.0f);
+        lfo1Phase = wrapCycle (lfo1Phase + renderParams.lfo1Rate / static_cast<float> (currentSampleRate));
+        lfo2Phase = wrapCycle (lfo2Phase + renderParams.lfo2Rate / static_cast<float> (currentSampleRate));
+        lfo3Phase = wrapCycle (lfo3Phase + renderParams.rhythmGateRate / static_cast<float> (currentSampleRate));
     }
 
     while (hasMidi)

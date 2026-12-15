@@ -193,6 +193,9 @@ private:
         bool arpControlled = false;
         int midiNote = -1;
         int stopFade = 0;
+        // Cache only the curve calculation. Both ADSRs still advance every sample.
+        float lastAmpInput = -1.0f, lastFilterInput = -1.0f, lastCurve = 0.0f;
+        float shapedAmp = 0.0f, shapedFilter = 0.0f;
         float lastPitch = -1.0f, pitchHz = 0.0f;
         float currentMidiNote = -1.0f;
         float targetMidiNote = -1.0f;
