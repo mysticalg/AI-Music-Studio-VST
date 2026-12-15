@@ -3,6 +3,8 @@
 
 #if JUCE_WINDOWS
 #include <windows.h>
+#elif JUCE_MAC || JUCE_LINUX
+#include <dlfcn.h>
 #endif
 #include <limits>
 #include <map>
@@ -1455,6 +1457,24 @@ juce::File bundledInstrumentResourceRoot (const juce::String& folderName)
                 if (legacyBundledRoot.isDirectory())
                     return legacyBundledRoot;
             }
+        }
+    }
+   #elif JUCE_MAC || JUCE_LINUX
+    // Locate the loaded plug-in, even when another host opens it from
+    // a different directory. Both VST3 layouts put Resources beside the
+    // MacOS or <architecture>-linux binary directory inside Contents.
+    Dl_info module {};
+    if (dladdr (reinterpret_cast<const void*> (&bundledInstrumentResourceRoot), &module) != 0
+        && module.dli_fname != nullptr)
+    {
+        const auto binary = juce::File::getCurrentWorkingDirectory().getChildFile (
+            juce::String::fromUTF8 (module.dli_fname));
+        const auto contents = binary.getParentDirectory().getParentDirectory();
+        if (contents.getFileName() == "Contents")
+        {
+            const auto root = contents.getChildFile ("Resources").getChildFile (folderName);
+            if (root.isDirectory())
+                return root;
         }
     }
    #endif
