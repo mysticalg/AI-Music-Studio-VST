@@ -1895,7 +1895,8 @@ void AdvancedVSTiAudioProcessor::reset()
         voice.externalSampleLoopEnd = 0;
         voice.externalSampleLoopEnabled = false;
         voice.externalSample.reset();
-        voice.unisonPhases.fill (0.0f);
+        voice.sawBeatPhase.fill (0.0f);
+    voice.unisonPhases.fill (0.0f);
         voice.unisonSyncPhases.fill (0.0f);
         voice.unisonSamplePositions.fill (0.0f);
         voice.ampEnv.reset();
@@ -3500,6 +3501,7 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
     {
         assignAcousticSampleToVoice (voice, midiNote, velocity);
     }
+    voice.sawBeatPhase.fill (0.0f);
     voice.unisonPhases.fill (0.0f);
     voice.unisonSyncPhases.fill (0.0f);
     voice.unisonSamplePositions.fill (0.0f);
@@ -3840,11 +3842,11 @@ float AdvancedVSTiAudioProcessor::fmOperator (VoiceState& voice, float baseFreq,
 
 float AdvancedVSTiAudioProcessor::oscSample (VoiceState& voice, float baseFreq, OscType type, float syncAmount, float pulseWidth)
 {
-    return oscSampleForState (voice.phase, voice.syncPhase, voice.samplePos, baseFreq, type, syncAmount, pulseWidth);
+    return oscSampleForState (voice.phase, voice.syncPhase, voice.samplePos, baseFreq, type, syncAmount, pulseWidth, voice.sawBeatPhase[0]);
 }
 
 float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& syncPhase, float& samplePos,
-                                                     float baseFreq, OscType type, float syncAmount, float pulseWidth)
+                                                     float baseFreq, OscType type, float syncAmount, float pulseWidth, float& beatPhase)
 {
     auto increment = baseFreq / static_cast<float> (currentSampleRate);
     const auto clampedPulseWidth = juce::jlimit (0.05f, 0.95f, pulseWidth);
@@ -3860,7 +3862,7 @@ float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& syncPh
         case OscType::saw: return 2.0f * phase - 1.0f;
         case OscType::square: return phase < clampedPulseWidth ? 1.0f : -1.0f;
         case OscType::noise: return random.nextFloat() * 2.0f - 1.0f;
-        case OscType::hypersaw: return hypersawSample (phase, clampedPulseWidth);
+        case OscType::hypersaw: return hypersawSample (phase, increment, clampedPulseWidth, beatPhase);
         case OscType::wavetableFormant: return wavetableOscSample (phase, baseFreq, clampedPulseWidth, 0);
         case OscType::wavetableComplex: return wavetableOscSample (phase, baseFreq, clampedPulseWidth, 1);
         case OscType::wavetableMetal: return wavetableOscSample (phase, baseFreq, clampedPulseWidth, 2);
@@ -3915,7 +3917,7 @@ float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& syncPh
     }
 }
 
-float AdvancedVSTiAudioProcessor::basicOscSample (float& phase, float frequency, OscType type, float pulseWidth)
+float AdvancedVSTiAudioProcessor::basicOscSample (float& phase, float frequency, OscType type, float pulseWidth, float& beatPhase)
 {
     const auto increment = frequency / static_cast<float> (currentSampleRate);
     const auto clampedPulseWidth = juce::jlimit (0.05f, 0.95f, pulseWidth);
@@ -3926,7 +3928,7 @@ float AdvancedVSTiAudioProcessor::basicOscSample (float& phase, float frequency,
         case OscType::saw: return (2.0f * phase) - 1.0f;
         case OscType::square: return phase < clampedPulseWidth ? 1.0f : -1.0f;
         case OscType::noise: return random.nextFloat() * 2.0f - 1.0f;
-        case OscType::hypersaw: return hypersawSample (phase, clampedPulseWidth);
+        case OscType::hypersaw: return hypersawSample (phase, increment, clampedPulseWidth, beatPhase);
         case OscType::wavetableFormant: return wavetableOscSample (phase, frequency, clampedPulseWidth, 0);
         case OscType::wavetableComplex: return wavetableOscSample (phase, frequency, clampedPulseWidth, 1);
         case OscType::wavetableMetal: return wavetableOscSample (phase, frequency, clampedPulseWidth, 2);
@@ -4011,20 +4013,25 @@ void AdvancedVSTiAudioProcessor::applyPendingUiActions (juce::MidiBuffer& midiMe
     }
 }
 
-float AdvancedVSTiAudioProcessor::hypersawSample (float phase, float shape) const
+float AdvancedVSTiAudioProcessor::hypersawSample (float phase, float increment, float shape, float& beatPhase) const
 {
-    constexpr std::array<float, 5> offsets { -2.0f, -1.0f, 0.0f, 1.0f, 2.0f };
-    constexpr std::array<float, 5> weights { 0.18f, 0.23f, 0.28f, 0.23f, 0.18f };
-
-    const auto spread = juce::jmap (juce::jlimit (0.05f, 0.95f, shape), 0.004f, 0.12f);
-    float sample = 0.0f;
-
-    for (size_t index = 0; index < offsets.size(); ++index)
+    // One continuous beat phase fans the five saws out symmetrically.
+    // At maximum width the outer pair runs approximately +/- 16 cents.
+    const float delta = increment * shape * .005f;
+    beatPhase += delta;
+    beatPhase -= std::floor (beatPhase);
+    float sample = 0;
+    for (int n = -2; n <= 2; ++n)
     {
-        const auto detunedPhase = std::fmod (phase + offsets[index] * spread + 1.0f, 1.0f);
-        sample += ((2.0f * detunedPhase) - 1.0f) * weights[index];
+        float t = phase + n * (beatPhase + .043f);
+        t -= std::floor (t);
+        const float dt = juce::jlimit (.00001f, .49f, std::abs (increment + n * delta));
+        float saw = 2*t - 1;
+        // Polynomial step correction at the wrap reduces aliasing on high notes.
+        if (t < dt) { const float x = 1 - t / dt; saw += x*x; }
+        else if (t > 1-dt) { const float x = 1 + (t-1)/dt; saw -= x*x; }
+        sample += saw * (n == 0 ? .32f : std::abs(n) == 1 ? .24f : .19f);
     }
-
     return juce::jlimit (-1.0f, 1.0f, sample);
 }
 
@@ -4781,7 +4788,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
                                     baseHz * (voiceMod.detune == 0.0f ? params.ratios[(size_t) i] : std::pow (2.0f, osc1Pitch / 12.0f)) + fm,
                                     params.oscType,
                                     juce::jlimit (0.0f, 4.0f, params.syncAmount + voiceMod.syncAmount),
-                                    osc1Shape);
+                                    osc1Shape, voice.sawBeatPhase[(size_t) i]);
         }
 
         s /= static_cast<float> (params.unisonVoices);
@@ -5208,8 +5215,8 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         const auto osc2Hz = juce::jlimit (20.0f, 18000.0f, baseHz * osc2Ratio);
         const auto osc3Ratio = std::pow (2.0f, (params.osc3Semitone + params.osc3Detune + voiceMod.osc23Pitch) / 12.0f);
         const auto osc3Hz = juce::jlimit (10.0f, 12000.0f, baseHz * osc3Ratio);
-        const auto osc2 = basicOscSample (voice.osc2Phase, osc2Hz, static_cast<OscType> (params.osc2Type), osc2Shape);
-        const auto sub = basicOscSample (voice.subPhase, osc3Hz, static_cast<OscType> (params.osc3Type), osc3Shape);
+        const auto osc2 = basicOscSample (voice.osc2Phase, osc2Hz, static_cast<OscType> (params.osc2Type), osc2Shape, voice.sawBeatPhase[maxUnisonOscillators]);
+        const auto sub = basicOscSample (voice.subPhase, osc3Hz, static_cast<OscType> (params.osc3Type), osc3Shape, voice.sawBeatPhase[maxUnisonOscillators + 1]);
         const auto ring = (s * osc2) * juce::jlimit (0.0f, 1.0f, params.ringModAmount + voiceMod.ringModAmount);
         const auto noiseBed = (random.nextFloat() * 2.0f - 1.0f) * juce::jlimit (0.0f, 1.2f, params.noiseLevel + voiceMod.noiseVolume);
         const auto oscBlend = juce::jlimit (0.0f, 1.0f, params.osc2Mix + voiceMod.osc2Mix);

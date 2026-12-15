@@ -218,6 +218,7 @@ private:
         bool externalSampleLoopEnabled = false;
         std::shared_ptr<const ExternalSampleData> externalSample;
         std::array<float, maxUnisonOscillators> unisonPhases {};
+        std::array<float, maxUnisonOscillators + 2> sawBeatPhase {};
         std::array<float, maxUnisonOscillators> unisonSyncPhases {};
         std::array<float, maxUnisonOscillators> unisonSamplePositions {};
 
@@ -695,10 +696,10 @@ private:
     float renderDrumVoiceSample (VoiceState& voice);
     float renderExternalPadVoiceSample (VoiceState& voice);
     float oscSample (VoiceState& voice, float baseFreq, OscType type, float syncAmount, float pulseWidth);
-    float oscSampleForState (float& phase, float& syncPhase, float& samplePos, float baseFreq, OscType type, float syncAmount, float pulseWidth);
-    float basicOscSample (float& phase, float frequency, OscType type, float pulseWidth);
+    float oscSampleForState (float& phase, float& syncPhase, float& samplePos, float baseFreq, OscType type, float syncAmount, float pulseWidth, float& beatPhase);
+    float basicOscSample (float& phase, float frequency, OscType type, float pulseWidth, float& beatPhase);
     float wavetableOscSample (float& phase, float frequency, float shape, int variant);
-    float hypersawSample (float phase, float shape) const;
+    float hypersawSample (float phase, float increment, float shape, float& beatPhase) const;
     float fmOperator (VoiceState& voice, float baseFreq, float amount);
     float lfoValue (int shape, float phase) const;
     void prepareSampleBanks();

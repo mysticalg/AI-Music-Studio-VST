@@ -425,6 +425,11 @@ struct Group : Component
         auto r = getLocalBounds();
         sheet (g, r, panel, edge);
         mutagenConsole::panel (g,r,.73f);
+        if (focusedOsc)
+        {
+            g.setColour (lf.accent.withAlpha (.85f));
+            g.drawRoundedRectangle (r.toFloat().reduced (1), 6, 1.5f);
+        }
         if (name.isNotEmpty())
         {
             auto top = r.reduced (24, 5).removeFromTop (20);
@@ -436,6 +441,7 @@ struct Group : Component
     Processor& p;
     Style& lf;
     String name;
+    bool focusedOsc = false;
     OwnedArray<Control> controls;
     std::unique_ptr<Envelope> curve;
     float total = 0;
@@ -1070,6 +1076,24 @@ private:
     void buildVirus()
     {
         auto& osc=page ("Oscillators");
+        // The waveform selectors remain reachable from every edit page.
+        for (int i=0; i<3; ++i)
+        {
+            auto* button = oscSelect.add (new Key ("OSC " + String(i+1), lf.accent));
+            button->setTooltip ("Select oscillator " + String(i+1) + " and choose a waveform");
+            button->onClick = [this,i]
+            {
+                showPage (0);
+                for (int j=0; j<3; ++j)
+                {
+                    oscSelect[j]->setToggleState (j==i,dontSendNotification);
+                    pages[0]->groups[j]->focusedOsc = (j==i);
+                }
+                pages[0]->repaint();
+                pages[0]->groups[i]->controls[0]->combo->showPopup();
+            };
+            addAndMakeVisible (button);
+        }
         for (int i=1;i<=3;++i)
         {
             const auto id="OSC"+String(i);
@@ -1077,6 +1101,18 @@ private:
             auto& g=osc.group ("Oscillator "+String(i));
             g.add (i==1 ? "OSCTYPE" : id+"TYPE","Waveform",1.65f);
             g.add (id+"SEMITONE","Semitone");g.add (id+"DETUNE","Detune");g.add (id+"PW","Pulse width");
+            auto* wave = g.controls[0]->combo.get();
+            if (i > 1) wave->setItemEnabled (5,false);
+            auto describe = [&g, wave]
+            {
+                auto* shape = g.controls[3];
+                const int choice = wave->getSelectedId();
+                shape->name = choice == 6 ? "Saw spread" : choice >= 7 ? "WT shape" : "Pulse width";
+                shape->setEnabled (choice == 3 || choice >= 6);
+                shape->repaint();
+            };
+            wave->onChange = describe;
+            describe();
             if (i==1)
             {
                 g.add ("UNISON","Unison");g.add ("DETUNE","Spread");
@@ -1234,10 +1270,12 @@ private:
         if (!vec && !drum)
         {
             auto bar=area.removeFromTop (39).reduced (12,0);
-            const int tabWidth = jmin (110,(bar.getWidth()-(virus ? 168 : 0))/tabs.size());
+            const int tabWidth = jmin (110,(bar.getWidth()-(virus ? 332 : 0))/tabs.size());
             for(auto* tab:tabs) tab->setBounds (bar.removeFromLeft (tabWidth));
             if (virus)
             {
+                for (auto* button : oscSelect)
+                    button->setBounds (bar.removeFromLeft (54).withSizeKeepingCentre (51,29));
                 random.setBounds (bar.removeFromRight (81).withSizeKeepingCentre (81,29));
                 bar.removeFromRight (6);
                 hold.setBounds (bar.removeFromRight (78).withSizeKeepingCentre (78,29));
@@ -1328,7 +1366,7 @@ private:
     std::unique_ptr<State::ButtonAttachment> automationAttachment;
     ComboBox preset;
     std::unique_ptr<State::ComboBoxAttachment> presetAttachment;
-    OwnedArray<Key> tabs;
+    OwnedArray<Key> tabs, oscSelect;
     OwnedArray<Page> pages;
     OwnedArray<Pad> pads;
     OwnedArray<Group> padControls;
