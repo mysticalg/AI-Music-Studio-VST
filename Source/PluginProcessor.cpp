@@ -1,6 +1,10 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+#if AIMS_INSTRUMENT_FLAVOR == 10
+ #include "MutagenMachines.h"
+#endif
+
 #if JUCE_WINDOWS
 #include <windows.h>
 #elif JUCE_MAC || JUCE_LINUX
@@ -759,6 +763,26 @@ juce::File vecPadLibraryRoot()
     if (bundledRoot.isDirectory())
         return bundledRoot;
 
+    // A private plug-in can point to an existing local library. The pointer
+    // is local to that bundle. No host, project or global setting is changed.
+    const auto custom = bundledInstrumentResourceRoot ("UserKit");
+    if (custom.isDirectory())
+    {
+        const auto file = custom.getChildFile ("VEC1.txt");
+        if (! file.existsAsFile() || file.getSize() > 4096)
+            return {};
+        const auto local = file.loadFileAsString().trim().replaceCharacter ('\\', '/');
+        if (! juce::File::isAbsolutePath (local) || local.containsAnyOf ("\r\n"))
+            return {};
+       #if JUCE_WINDOWS
+        if (local.length() < 4 || local.substring (1, 3) != ":/"
+            || GetDriveTypeW (local.substring (0, 3).replaceCharacter ('/', '\\').toWideCharPointer()) != DRIVE_FIXED)
+            return {};
+       #endif
+        const juce::File root (local);
+        return root.getChildFile ("VEC1 Bassdrums").isDirectory() ? root : juce::File {};
+    }
+
     // Optional user library. A public build must never embed a workstation path.
     const auto chosen = juce::SystemStats::getEnvironmentVariable ("MUTAGEN_VEC1_DIR", {});
     return juce::File::isAbsolutePath (chosen) ? juce::File (chosen) : juce::File {};
@@ -1169,25 +1193,29 @@ bool nearlyEqual (float a, float b) noexcept
     return std::abs (a - b) <= eqCacheTolerance;
 }
 
-// An oscillator usually advances by less than one turn. Keep the original
-// signed remainder for reverse FM, large sync increments and outliers.
+// Round toward minus infinity for negative phase modulation. Signed
+// remainders would put a saw ramp or wavetable outside its legal range.
 inline float wrapCycle (float phase) noexcept
 {
     if (phase >= 0.0f && phase < 2.0f)
         return phase < 1.0f ? phase : phase - 1.0f;
 
-    return std::fmod (phase, 1.0f);
+    return phase - std::floor (phase);
 }
 
-float shapedEnv (float value, float curve)
+inline float stepCorrection (float t, float dt) noexcept
 {
-    if (curve == 0.0f)
-        return juce::jlimit (0.0001f, 1.0f, value);
-
-    if (curve >= 0.0f)
-        return std::pow (juce::jlimit (0.0001f, 1.0f, value), 1.0f + 5.0f * curve);
-
-    return 1.0f - std::pow (juce::jlimit (0.0f, 1.0f, 1.0f - value), 1.0f + 5.0f * -curve);
+    if (t < dt)
+    {
+        const float y = 1.0f - t / dt;
+        return -y * y;
+    }
+    if (t > 1.0f - dt)
+    {
+        const float y = 1.0f + (t - 1.0f) / dt;
+        return y * y;
+    }
+    return 0.0f;
 }
 
 float softSaturate (float value)
@@ -1599,10 +1627,18 @@ AdvancedVSTiAudioProcessor::AdvancedVSTiAudioProcessor()
     pendingPreviewMidi.ensureSize (1024);
     audioFormatManager.registerBasicFormats();
     initializeExternalPadLibrary();
+    if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+    {
+        kitSelector = apvts.getRawParameterValue ("VECKIT");
+        mixSelector = apvts.getRawParameterValue ("VECCONSOLE");
+    }
     for (auto* param : getParameters())
         if (auto* identified = dynamic_cast<juce::AudioProcessorParameterWithID*> (param))
             apvts.addParameterListener (identified->paramID, this);
     applyPresetByIndex (0);
+    if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+        if (! hasMainKit())
+            setParameterActual ("VECKIT", (float) lmStudioKit);
 
 }
 
@@ -1677,6 +1713,64 @@ juce::String AdvancedVSTiAudioProcessor::externalPadReleaseParameterId (int padI
     return externalPadReleaseParameterIdForIndex (padIndex);
 }
 
+bool AdvancedVSTiAudioProcessor::hasLinnKit() const noexcept
+{
+    return padCatalogue && padCatalogue->linnReady;
+}
+
+bool AdvancedVSTiAudioProcessor::hasMainKit() const noexcept
+{
+    return padCatalogue && padCatalogue->mainReady;
+}
+
+bool AdvancedVSTiAudioProcessor::hasLocalMix() const noexcept
+{
+    return padCatalogue && padCatalogue->printReady;
+}
+
+int AdvancedVSTiAudioProcessor::currentKit() const noexcept
+{
+    if (kitSelector == nullptr || mixSelector == nullptr) return 0;
+    const auto kit = juce::roundToInt (kitSelector->load (std::memory_order_relaxed));
+    if (mixSelector->load (std::memory_order_relaxed) >= .5f)
+    {
+        if (kit == ldStudioKit) return consoleKit;
+        if (kit == localKit) return localMix;
+    }
+    return kit;
+}
+
+void AdvancedVSTiAudioProcessor::selectKit (int kit)
+{
+    if (kit < 0 || kit > localMix || kit == currentKit()) return;
+    setParameterActual ("VECKIT", (float) (kit == consoleKit ? ldStudioKit : kit == localMix ? localKit : kit));
+    setParameterActual ("VECCONSOLE", kit >= consoleKit ? 1.f : 0.f);
+}
+
+juce::StringArray AdvancedVSTiAudioProcessor::drumKitNames()
+{
+    // Keep revision 2 hosts' normalised parameter values at even indices.
+    return { "Main library", "Midnight / 82", "LM-1 / Studio", "Soundstage / FX",
+             "LM-1 / Cassette", "Detroit / 89", "LinnDrum / Room", "Sunset / 84",
+             "LinnDrum / Studio", "Pulse / Electronic", "LinnDrum / Local" };
+}
+
+const AdvancedVSTiAudioProcessor::PadBank* AdvancedVSTiAudioProcessor::kitAt (int index) const noexcept
+{
+    if (index == 0 && ! hasMainKit())
+        index = lmStudioKit;
+    if (padCatalogue == nullptr || index <= 0 || index > localMix)
+        return nullptr;
+    if (index == consoleKit || index == localMix)
+        return index == localMix && hasLocalMix() ? &padCatalogue->printed : &padCatalogue->factory.back();
+    if (index == localKit)
+    {
+        if (hasLinnKit()) return &padCatalogue->linn;
+        index = ldStudioKit;
+    }
+    return &padCatalogue->factory[(size_t) (index - 1)];
+}
+
 AdvancedVSTiAudioProcessor::ExternalPadState AdvancedVSTiAudioProcessor::getExternalPadState (int padIndex) const
 {
     ExternalPadState state;
@@ -1687,13 +1781,38 @@ AdvancedVSTiAudioProcessor::ExternalPadState AdvancedVSTiAudioProcessor::getExte
     state.note = vecPadNotes[static_cast<size_t> (padIndex)];
     state.midiNote = vecPadMidiStart + padIndex;
 
-    if (! juce::isPositiveAndBelow (padIndex, static_cast<int> (externalPads.size())))
+    const auto kit = currentKit();
+    if (const auto* machine = kitAt (kit))
+    {
+        if (kit == consoleKit) state.preset = "Linn Mix";
+        else if (kit == localMix) state.preset = hasLocalMix() ? "Linn Mix / Local" : "Linn Mix fallback";
+        else state.preset = drumKitNames()[kit];
+        if (kit == 0 && ! hasMainKit()) state.preset = "LM-1 fallback";
+        if (kit == localKit && ! hasLinnKit())
+            state.preset = "Studio fallback";
+        const auto& sounds = (*machine)[(size_t) padIndex];
+        if (sounds.empty())
+        {
+            state.sample = "Kit missing";
+            return state;
+        }
+        const int selected = juce::jlimit (0, (int) sounds.size() - 1,
+            paramIndex (apvts, linnVariantId (padIndex).toRawUTF8()));
+        const auto& sound = *sounds[(size_t) selected];
+        state.title = sound.presetName;
+        state.sample = sound.displayName;
+        state.canStepLeft = selected > 0;
+        state.canStepRight = selected + 1 < (int) sounds.size();
+        return state;
+    }
+
+    if (! padCatalogue || ! juce::isPositiveAndBelow (padIndex, static_cast<int> (padCatalogue->pads.size())))
     {
         state.sample = "Library missing";
         return state;
     }
 
-    const auto& pad = externalPads[static_cast<size_t> (padIndex)];
+    const auto& pad = padCatalogue->pads[static_cast<size_t> (padIndex)];
     if (! pad.displayName.isEmpty())
         state.title = pad.displayName;
     if (! pad.noteName.isEmpty())
@@ -1719,10 +1838,21 @@ AdvancedVSTiAudioProcessor::ExternalPadState AdvancedVSTiAudioProcessor::getExte
 
 void AdvancedVSTiAudioProcessor::stepExternalPadSample (int padIndex, int delta)
 {
-    if (! isVec1DrumPadFlavor() || ! juce::isPositiveAndBelow (padIndex, static_cast<int> (externalPads.size())) || delta == 0)
+    if (! isVec1DrumPadFlavor() || ! padCatalogue
+        || ! juce::isPositiveAndBelow (padIndex, static_cast<int> (padCatalogue->pads.size())) || delta == 0)
         return;
 
-    const auto& pad = externalPads[static_cast<size_t> (padIndex)];
+    if (const auto* machine = kitAt (currentKit()))
+    {
+        const auto last = (int) (*machine)[(size_t) padIndex].size() - 1;
+        if (last <= 0) return;
+        const auto id = linnVariantId (padIndex);
+        const int selected = juce::jlimit (0, last, paramIndex (apvts, id.toRawUTF8()));
+        setParameterActual (id.toRawUTF8(), (float) juce::jlimit (0, last, selected + delta));
+        return;
+    }
+
+    const auto& pad = padCatalogue->pads[static_cast<size_t> (padIndex)];
     if (pad.samples.empty())
         return;
 
@@ -1744,10 +1874,15 @@ void AdvancedVSTiAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     fadeSamples = juce::jmax (1, juce::roundToInt (sampleRate * 0.004));
     cutoffControl = apvts.getRawParameterValue ("CUTOFF");
     if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+    {
         for (int i = 0; i < vecPadCount; ++i)
             padControls[(size_t) i] = { apvts.getRawParameterValue (externalPadLevelParameterIdForIndex (i)),
                                         apvts.getRawParameterValue (externalPadSustainParameterIdForIndex (i)),
-                                        apvts.getRawParameterValue (externalPadReleaseParameterIdForIndex (i)) };
+                                        apvts.getRawParameterValue (externalPadReleaseParameterIdForIndex (i)),
+                                        apvts.getRawParameterValue (padTuningId (i)),
+                                        apvts.getRawParameterValue (padAttackId (i)),
+                                        apvts.getRawParameterValue (linnVariantId (i)) };
+    }
     if constexpr (buildFlavor() == InstrumentFlavor::advanced)
         for (int i = 0; i < 6; ++i)
         {
@@ -1835,6 +1970,9 @@ void AdvancedVSTiAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     baseParams = renderParams;
     refreshExternalPadSamples();
     applyEnvelopeSettings();
+    expressionPitch.reset (sampleRate, 0.003);
+    expressionVibrato.reset (sampleRate, 0.004);
+    resetExpression();
     reset();
 }
 
@@ -1847,6 +1985,7 @@ void AdvancedVSTiAudioProcessor::releaseResources()
 void AdvancedVSTiAudioProcessor::reset()
 {
     wasPlaying = false;
+    resetExpression();
     heldNotes.clearQuick();
     resetArpState();
     lfo1Phase = 0.0f;
@@ -1910,7 +2049,6 @@ void AdvancedVSTiAudioProcessor::reset()
         voice.externalSample.reset();
         voice.sawBeatPhase.fill (0.0f);
     voice.unisonPhases.fill (0.0f);
-        voice.unisonSyncPhases.fill (0.0f);
         voice.unisonSamplePositions.fill (0.0f);
         voice.ampEnv.reset();
         voice.filterEnv.reset();
@@ -2005,16 +2143,99 @@ juce::String AdvancedVSTiAudioProcessor::externalPadReleaseParameterIdForIndex (
     return "VECPADRELEASE_" + juce::String (padIndex + 1);
 }
 
+void AdvancedVSTiAudioProcessor::loadFactoryKits (PadCatalogue& catalog)
+{
+   #if AIMS_INSTRUMENT_FLAVOR == 10
+    // All models are generated offline. Decode once per shared catalogue
+    // during construction. A strike only latches a pointer to its wave.
+    const auto* bank = MutagenMachines::DrumMachines_mtg;
+    // Keep upper harmonics when pitching down and prevent foldback when
+    // tuning bright metal percussion above the host's Nyquist frequency.
+    const auto pi = juce::MathConstants<double>::pi;
+    for (int band = 0; band < 24; ++band)
+        for (int phase = 0; phase <= 64; ++phase)
+        {
+            auto& row = catalog.kernels[(size_t) band][(size_t) phase];
+            const double ratio = band == 0 ? 1.0 : .94 - (band - 1) * .037;
+            double sum = 0.0;
+            for (int i = 0; i < 24; ++i)
+            {
+                const auto x = pi * (i - 11.0 - phase / 64.0);
+                const auto win = .42 + .5 * std::cos (x / 12.) + .08 * std::cos (x / 6.);
+                const auto tap = win * (std::abs (x) < 1.e-8 ? ratio : std::sin (x * ratio) / x);
+                row.taps[i] = (float) tap;
+                sum += tap;
+            }
+            for (auto& v : row.taps) v /= (float) sum;
+        }
+    juce::MemoryInputStream stream (bank, MutagenMachines::DrumMachines_mtgSize, false);
+    if (stream.readInt() != 0x3147544d) return;
+    const int entries = stream.readShort(), waves = stream.readShort();
+    const int rate = stream.readInt();
+    if (entries <= 0 || entries > 512 || waves <= 0 || waves > entries || rate != 32000) return;
+    struct Slot { int kit, pad, wave; juce::String title, articulation; };
+    std::vector<Slot> slots;
+    slots.reserve ((size_t) entries);
+    for (int i = 0; i < entries; ++i)
+    {
+        const int kit = stream.readByte() - 1, pad = stream.readByte() - vecPadMidiStart;
+        const int wave = stream.readShort();
+        if (! juce::isPositiveAndBelow (kit, builtInKits) || ! juce::isPositiveAndBelow (pad, vecPadCount)
+            || ! juce::isPositiveAndBelow (wave, waves)) return;
+        slots.push_back ({ kit, pad, wave, stream.readString(), stream.readString() });
+    }
+    struct View { const char* data; int frames; };
+    std::vector<View> views;
+    views.reserve ((size_t) waves);
+    for (int i = 0; i < waves; ++i)
+    {
+        const auto frames = stream.readInt();
+        if (frames < 1 || frames > rate * 6 || stream.getNumBytesRemaining() < 2 * frames) return;
+        views.push_back ({ bank + stream.getPosition(), frames });
+        stream.skipNextBytes (2 * frames);
+    }
+    for (const auto& slot : slots)
+    {
+        auto sound = std::make_shared<ExternalSampleData>();
+        sound->sampleRate = rate;
+        sound->presetName = slot.title;
+        sound->displayName = slot.articulation;
+        const auto& wave = views[(size_t) slot.wave];
+        sound->audio.setSize (1, wave.frames);
+        auto* out = sound->audio.getWritePointer (0);
+        for (int i = 0; i < wave.frames; ++i)
+            out[i] = (float) (std::int16_t) juce::ByteOrder::littleEndianShort (wave.data + 2 * i) / 32768.0f;
+        catalog.factory[(size_t) slot.kit][(size_t) slot.pad].push_back (std::move (sound));
+    }
+   #else
+    juce::ignoreUnused (catalog);
+   #endif
+}
+
 void AdvancedVSTiAudioProcessor::initializeExternalPadLibrary()
 {
     if constexpr (buildFlavor() != InstrumentFlavor::vec1DrumPad)
         return;
 
-    externalPads.clear();
-    externalPads.reserve (vecPadCount);
-
+    // Called only from processor construction. A new generation is scanned
+    // when the last instance closes or the pointer changes to another root.
     const auto libraryRoot = vecPadLibraryRoot();
-    const auto topLevelFolders = findSortedChildDirectories (libraryRoot);
+    static std::mutex scan;
+    static std::weak_ptr<PadCatalogue> current;
+    const std::lock_guard<std::mutex> guard (scan);
+    if (auto existing = current.lock(); existing && existing->root == libraryRoot)
+    {
+        padCatalogue = std::move (existing);
+        return;
+    }
+
+    auto catalogue = std::make_shared<PadCatalogue>();
+    catalogue->root = libraryRoot;
+    auto& externalPads = catalogue->pads;
+    externalPads.reserve (vecPadCount);
+    loadFactoryKits (*catalogue);
+    const auto topLevelFolders = libraryRoot.isDirectory() ? findSortedChildDirectories (libraryRoot)
+                                                           : std::vector<juce::File> {};
 
     for (int padIndex = 0; padIndex < vecPadCount; ++padIndex)
     {
@@ -2083,8 +2304,43 @@ void AdvancedVSTiAudioProcessor::initializeExternalPadLibrary()
             }
         }
 
+        catalogue->mainReady |= ! pad.samples.empty();
         externalPads.push_back (std::move (pad));
     }
+    // Optional, module-local kit. Never append these to the original lists:
+    // projects rely on their original index and on switching back unchanged.
+    const auto kits = bundledInstrumentResourceRoot ("Kits");
+    auto readLocalKit = [&] (const juce::String& directory, PadBank& bank)
+    {
+        const auto machine = kits.getChildFile (directory);
+        if (! machine.isDirectory()) return false;
+        juce::int64 remainingBytes = 16 * 1024 * 1024;
+        for (const auto& folder : findSortedChildDirectories (machine))
+        {
+            const auto label = folder.getFileName();
+            const int slot = label.getIntValue() - vecPadMidiStart;
+            if (! juce::isPositiveAndBelow (slot, vecPadCount)) continue;
+            auto& sounds = bank[(size_t) slot];
+            for (const auto& file : findSortedAudioFiles (folder))
+            {
+                if (file.getSize() <= 0 || file.getSize() > remainingBytes || sounds.size() >= 32
+                    || ! file.hasFileExtension ("wav")) continue;
+                remainingBytes -= file.getSize();
+                const auto name = file.getFileNameWithoutExtension().fromFirstOccurrenceOf (" ", false, false);
+                if (auto audio = loadExternalSampleData (file, name, label.substring (3)))
+                    sounds.push_back (std::move (audio));
+            }
+        }
+        return std::all_of (bank.begin(), bank.end(),
+                                            [] (const auto& pad) { return ! pad.empty(); });
+    };
+    if (kits.isDirectory())
+    {
+        catalogue->linnReady = readLocalKit ("LinnDrum", catalogue->linn);
+        catalogue->printReady = readLocalKit ("LinnMix", catalogue->printed);
+    }
+    current = catalogue;
+    padCatalogue = std::move (catalogue);
 }
 
 void AdvancedVSTiAudioProcessor::refreshExternalPadSamples()
@@ -2584,10 +2840,10 @@ void AdvancedVSTiAudioProcessor::loadExternalPadSample (int padIndex)
     if constexpr (buildFlavor() != InstrumentFlavor::vec1DrumPad)
         return;
 
-    if (! juce::isPositiveAndBelow (padIndex, static_cast<int> (externalPads.size())))
+    if (! padCatalogue || ! juce::isPositiveAndBelow (padIndex, static_cast<int> (padCatalogue->pads.size())))
         return;
 
-    const auto& pad = externalPads[static_cast<size_t> (padIndex)];
+    const auto& pad = padCatalogue->pads[static_cast<size_t> (padIndex)];
     if (pad.samples.empty())
     {
         std::atomic_store (&externalPadSamples[static_cast<size_t> (padIndex)], std::shared_ptr<const ExternalSampleData> {});
@@ -2602,10 +2858,28 @@ void AdvancedVSTiAudioProcessor::loadExternalPadSample (int padIndex)
         && std::atomic_load (&externalPadSamples[static_cast<size_t> (padIndex)]) != nullptr)
         return;
 
-    const auto sourceFile = juce::File::createFileWithoutCheckingPath (pad.samples[static_cast<size_t> (desiredIndex)].filePath);
-    const auto sampleData = loadExternalSampleData (sourceFile,
-                                                    pad.samples[static_cast<size_t> (desiredIndex)].displayName,
-                                                    pad.samples[static_cast<size_t> (desiredIndex)].presetName);
+    // Called by setup and message-thread sample changes, never processBlock.
+    // Track gains, envelopes and selection indices stay per processor.
+    const auto& selected = pad.samples[static_cast<size_t> (desiredIndex)];
+    const auto sourceFile = juce::File::createFileWithoutCheckingPath (selected.filePath);
+    const auto modified = sourceFile.getLastModificationTime();
+    const auto bytes = sourceFile.getSize();
+    std::shared_ptr<const ExternalSampleData> sampleData;
+    {
+        const std::lock_guard<std::mutex> guard (padCatalogue->lookup);
+        auto& entry = padCatalogue->sounds[selected.filePath];
+        if (entry.modified == modified && entry.bytes == bytes && bytes > 0)
+            sampleData = entry.audio.lock();
+    }
+    if (! sampleData && bytes > 0)
+    {
+        sampleData = loadExternalSampleData (sourceFile, selected.displayName, selected.presetName);
+        if (sampleData)
+        {
+            const std::lock_guard<std::mutex> guard (padCatalogue->lookup);
+            padCatalogue->sounds[selected.filePath] = { modified, bytes, sampleData };
+        }
+    }
     if (sampleData == nullptr)
     {
         std::atomic_store (&externalPadSamples[static_cast<size_t> (padIndex)], std::shared_ptr<const ExternalSampleData> {});
@@ -3390,14 +3664,27 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
     normalizeBuffer();
 }
 
+void AdvancedVSTiAudioProcessor::resetExpression() noexcept
+{
+    previousPitch = -1.0f;
+    noteStartedAtThisSample = false;
+    wheel = bend = 0.0f;
+    expressionPitch.setCurrentAndTargetValue (pitchNow = renderParams.pitchOffset);
+    expressionVibrato.setCurrentAndTargetValue (depthNow = renderParams.vibratoDepth);
+}
+
+void AdvancedVSTiAudioProcessor::setExpressionTargets() noexcept
+{
+    expressionPitch.setTargetValue (renderParams.pitchOffset + bend * renderParams.bendRange);
+    expressionVibrato.setTargetValue (renderParams.vibratoDepth + wheel * renderParams.wheelDepth);
+}
+
 int AdvancedVSTiAudioProcessor::activeVoiceLimit() const noexcept
 {
+    if (renderParams.monoEnabled) return 1;
     if constexpr (buildFlavor() == InstrumentFlavor::stringSynth
                   || buildFlavor() == InstrumentFlavor::stringEnsemble)
         return juce::jlimit (1, voiceLimitForFlavor(), renderParams.polyphony);
-
-    if constexpr (buildFlavor() == InstrumentFlavor::advanced)
-        return renderParams.monoEnabled ? 1 : voiceLimitForFlavor();
 
     return voiceLimitForFlavor();
 }
@@ -3421,24 +3708,9 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
     float oldestVoiceAge = -1.0f;
     float glideStartNote = static_cast<float> (midiNote);
 
-    const bool allowPortamento = buildFlavor() == InstrumentFlavor::advanced
-                                 && renderParams.monoEnabled
-                                 && renderParams.portamentoTime > 0.0001f;
-
-    if constexpr (isMonophonicFlavor())
-    {
-        heldNotes.clearQuick();
-        for (auto& activeVoice : voices)
-        {
-            if (! activeVoice.active)
-                continue;
-
-            activeVoice.active = false;
-            activeVoice.arpControlled = false;
-            activeVoice.ampEnv.reset();
-            activeVoice.filterEnv.reset();
-        }
-    }
+    const auto mono = polyphonyLimit == 1;
+    const auto glideMode = renderParams.glideMode;
+    const auto vintage = glideMode == 3 && renderParams.monoEnabled;
 
     for (int i = 0; i < polyphonyLimit; ++i)
     {
@@ -3458,10 +3730,32 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
     }
 
     auto& voice = voices[static_cast<size_t> (voiceIndex)];
-    if (allowPortamento && voice.active)
+    if constexpr (! isDrumFlavor())
     {
-        glideStartNote = voice.currentMidiNote >= 0.0f ? voice.currentMidiNote
-                                                       : static_cast<float> (voice.midiNote);
+        // Only one pitch source per sample. Members of a chord must never
+        // glide from one another just because their MIDI arrived in order.
+        const bool connected = mono ? (voice.active && voice.keyDown && voice.stopFade == 0)
+                                    : heldNotes.size() > 1;
+        const bool glide = renderParams.glideSamples > 0 && previousPitch >= 0.0f
+            && ! noteStartedAtThisSample && (glideMode == 2 || (glideMode == 1 && connected)
+                                           || (vintage && voice.active));
+        if (glide)
+            glideStartNote = mono && voice.active && voice.stopFade == 0 ? voice.currentMidiNote : previousPitch;
+        previousPitch = static_cast<float> (midiNote);
+        noteStartedAtThisSample = true;
+        voice.targetMidiNote = previousPitch;
+        voice.currentMidiNote = glideStartNote;
+        voice.glideRemaining = glide && ! vintage && glideStartNote != previousPitch ? renderParams.glideSamples : 0;
+        voice.glideStep = voice.glideRemaining > 0 ? (previousPitch - glideStartNote) / voice.glideRemaining : 0.0f;
+        if (mono && connected && glideMode == 1 && ! isArpControlled && ! isAcousticFlavor())
+        {
+            voice.midiNote = midiNote;
+            voice.noteAge = 0.0f;
+            return; // Continuous phase, gate and envelopes on a legato phrase.
+        }
+        voice.keyDown = true;
+        voice.vibratoPhase = 0.0f;
+        voice.vibratoAge = 0;
     }
 
     if (! foundVoice && voice.active)
@@ -3474,8 +3768,6 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
     voice.stopFade = 0;
     voice.arpControlled = isArpControlled;
     voice.midiNote = midiNote;
-    voice.currentMidiNote = allowPortamento ? glideStartNote : static_cast<float> (midiNote);
-    voice.targetMidiNote = static_cast<float> (midiNote);
     voice.velocity = velocity;
     voice.phase = 0.0f;
     voice.osc2Phase = 0.0f;
@@ -3505,9 +3797,44 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
     voice.externalSampleLoopStart = 0;
     voice.externalSampleLoopEnd = 0;
     voice.externalSampleLoopEnabled = false;
-    voice.externalSample = (externalPadIndex >= 0 && juce::isPositiveAndBelow (externalPadIndex, vecPadCount))
-                               ? std::atomic_load (&externalPadSamples[static_cast<size_t> (externalPadIndex)])
-                               : std::shared_ptr<const ExternalSampleData> {};
+    voice.externalSample.reset();
+    if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+    {
+        if (juce::isPositiveAndBelow (externalPadIndex, vecPadCount))
+        {
+            const auto index = static_cast<size_t> (externalPadIndex);
+            const auto& controls = padControls[index];
+            const auto selectedKit = currentKit();
+            const auto* machine = kitAt (selectedKit);
+            if (machine != nullptr)
+            {
+                const auto& variants = (*machine)[index];
+                if (! variants.empty())
+                {
+                    const int choice = juce::jlimit (0, (int) variants.size() - 1, juce::roundToInt (controls[5]->load()));
+                    voice.externalSample = variants[(size_t) choice];
+                }
+            }
+            else
+                voice.externalSample = std::atomic_load (&externalPadSamples[index]);
+
+            // Latch pitch and attack at the strike. No retuning a sounding
+            // tail when the next hit has an automated tuning or sample change.
+            if (voice.externalSample)
+            {
+                const double tune = controls[3]->load();
+                voice.padStep = juce::jlimit (0.125, 8.0, voice.externalSample->sampleRate / currentSampleRate
+                                                    * (tune == 0.0 ? 1.0 : std::exp2 (tune / 12.0)));
+                const auto modelled = machine != nullptr && (selectedKit != localKit || ! hasLinnKit())
+                                    && (selectedKit != localMix || ! hasLocalMix());
+                voice.padFilter = ! modelled ? -1 : voice.padStep <= 1.0 ? 0 :
+                    juce::jlimit (1, 23, 1 + juce::roundToInt ((.94 - .94 / voice.padStep) / .037));
+                const auto attack = controls[4]->load();
+                voice.padAttackRate = attack > 0 ? (float) (1.0 / (currentSampleRate * attack)) : 0.0f;
+                voice.padAttackPhase = attack > 0 ? 0.0f : 1.0f;
+            }
+        }
+    }
     if constexpr (buildFlavor() == InstrumentFlavor::piano)
         assignPianoSampleToVoice (voice, midiNote, velocity);
     else if constexpr (isAcousticFlavor())
@@ -3516,7 +3843,11 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
     }
     voice.sawBeatPhase.fill (0.0f);
     voice.unisonPhases.fill (0.0f);
-    voice.unisonSyncPhases.fill (0.0f);
+    if constexpr (supportsStack())
+        if (renderParams.stackPhase > 0.0f && renderParams.unisonVoices > 1)
+            for (int i = 1; i < renderParams.unisonVoices; ++i)
+                voice.unisonPhases[static_cast<size_t> (i)] = renderParams.stackPhase
+                    * std::fmod (0.618034f * i + 0.073f * midiNote, 1.0f);
     voice.unisonSamplePositions.fill (0.0f);
     voice.ampEnv.noteOn();
     voice.filterEnv.noteOn();
@@ -3710,12 +4041,29 @@ void AdvancedVSTiAudioProcessor::triggerArpStep()
 
 void AdvancedVSTiAudioProcessor::handleMidiMessage (const juce::MidiMessage& msg)
 {
+    if constexpr (! isDrumFlavor())
+    {
+        if (msg.isPitchWheel() || msg.isControllerOfType (1) || msg.isResetAllControllers())
+        {
+            if (msg.isPitchWheel())
+            {
+                const int shift = msg.getPitchWheelValue() - 8192;
+                bend = static_cast<float> (shift) / (shift > 0 ? 8191.0f : 8192.0f);
+            }
+            else if (msg.isControllerOfType (1)) wheel = msg.getControllerValue() / 127.0f;
+            else bend = wheel = 0.0f;
+            setExpressionTargets();
+            return;
+        }
+    }
     if (msg.isAllNotesOff() || msg.isAllSoundOff())
     {
+        resetExpression();
         heldNotes.clearQuick();
         resetArpState();
         for (auto& voice : voices)
         {
+            voice.keyDown = false;
             if (msg.isAllSoundOff() || isDrumFlavor())
                 voice.active = false;
             voice.ampEnv.noteOff();
@@ -3755,7 +4103,9 @@ void AdvancedVSTiAudioProcessor::handleMidiMessage (const juce::MidiMessage& msg
 
         if constexpr (! isDrumFlavor())
         {
-            heldNotes.addIfNotAlreadyThere (msg.getNoteNumber());
+            heldNotes.removeAllInstancesOf (msg.getNoteNumber());
+            heldNotes.add (msg.getNoteNumber());
+            heldVelocities[static_cast<size_t> (msg.getNoteNumber())] = msg.getFloatVelocity();
 
             if (renderParams.arpEnabled)
             {
@@ -3769,8 +4119,6 @@ void AdvancedVSTiAudioProcessor::handleMidiMessage (const juce::MidiMessage& msg
         }
 
         startVoiceForMidiNote (msg.getNoteNumber(), msg.getFloatVelocity(), externalPadIndex, false);
-        if constexpr (! isDrumFlavor())
-            heldNotes.addIfNotAlreadyThere (msg.getNoteNumber());
         return;
     }
 
@@ -3818,10 +4166,19 @@ void AdvancedVSTiAudioProcessor::handleMidiMessage (const juce::MidiMessage& msg
             return;
         }
 
+        if (renderParams.glideMode == 1 && activeVoiceLimit() == 1 && ! heldNotes.isEmpty()
+            && voices.front().active && voices.front().midiNote == note)
+        {
+            const auto held = heldNotes.getLast();
+            startVoiceForMidiNote (held, heldVelocities[static_cast<size_t> (held)], -1, false);
+            return;
+        }
+
         for (auto& voice : voices)
         {
             if (voice.active && voice.midiNote == note)
             {
+                voice.keyDown = false;
                 voice.ampEnv.noteOff();
                 voice.filterEnv.noteOff();
             }
@@ -3846,101 +4203,94 @@ float AdvancedVSTiAudioProcessor::lfoValue (int shape, float phase) const
     return std::sin (twoPi * wrapped);
 }
 
-float AdvancedVSTiAudioProcessor::fmOperator (VoiceState& voice, float baseFreq, float amount)
+float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& samplePos, float baseFreq, OscType type,
+                                                     float syncAmount, float fmIndex, float pulseWidth, float& beatPhase)
 {
+    // The master advances by exactly one cycle per played period. Deriving
+    // the slave from the fractional master phase preserves sub-sample resets
+    // even at non-integral ratios, during pitch bends and across buffers.
+    baseFreq = juce::jlimit (1.0f, 0.48f * static_cast<float> (currentSampleRate), baseFreq);
     const auto increment = baseFreq / static_cast<float> (currentSampleRate);
-    voice.fmPhase = wrapCycle (voice.fmPhase + increment);
-    // Keep FM phase continuous when the depth is automated back above zero.
-    return amount == 0.0f ? 0.0f : std::sin (twoPi * voice.fmPhase) * amount;
-}
-
-float AdvancedVSTiAudioProcessor::oscSample (VoiceState& voice, float baseFreq, OscType type, float syncAmount, float pulseWidth)
-{
-    return oscSampleForState (voice.phase, voice.syncPhase, voice.samplePos, baseFreq, type, syncAmount, pulseWidth, voice.sawBeatPhase[0]);
-}
-
-float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& syncPhase, float& samplePos,
-                                                     float baseFreq, OscType type, float syncAmount, float pulseWidth, float& beatPhase)
-{
-    auto increment = baseFreq / static_cast<float> (currentSampleRate);
-    const auto clampedPulseWidth = juce::jlimit (0.05f, 0.95f, pulseWidth);
-
-    syncPhase = wrapCycle (syncPhase + increment * (1.0f + syncAmount));
-    if (syncPhase < increment)
-        phase = 0.0f;
-
     phase = wrapCycle (phase + increment);
-
-    switch (type)
+    if (type == OscType::sample)
     {
-        case OscType::saw: return 2.0f * phase - 1.0f;
-        case OscType::square: return phase < clampedPulseWidth ? 1.0f : -1.0f;
-        case OscType::noise: return random.nextFloat() * 2.0f - 1.0f;
-        case OscType::hypersaw: return hypersawSample (phase, increment, clampedPulseWidth, beatPhase);
-        case OscType::wavetableFormant: return wavetableOscSample (phase, baseFreq, clampedPulseWidth, 0);
-        case OscType::wavetableComplex: return wavetableOscSample (phase, baseFreq, clampedPulseWidth, 1);
-        case OscType::wavetableMetal: return wavetableOscSample (phase, baseFreq, clampedPulseWidth, 2);
-        case OscType::wavetableVocal: return wavetableOscSample (phase, baseFreq, clampedPulseWidth, 3);
-        case OscType::sample:
+        const auto& loadedSample = generatedBanks[static_cast<size_t> (juce::jlimit (0, 5, renderParams.sampleBank))];
+        if (loadedSample.getNumSamples() <= 1)
+            return 0.0f;
+        const auto totalSamples = loadedSample.getNumSamples();
+        const auto loopStart = juce::jlimit (0, totalSamples - 1, juce::roundToInt (renderParams.sampleStart * static_cast<float> (totalSamples - 1)));
+        const auto loopEnd = juce::jlimit (loopStart + 1, totalSamples, juce::roundToInt (renderParams.sampleEnd * static_cast<float> (totalSamples)));
+        if (samplePos < static_cast<float> (loopStart) || samplePos >= static_cast<float> (loopEnd))
+            samplePos = static_cast<float> (loopStart);
+
+        auto interpolatedLoadedSampleAt = [&] (float position) -> float
         {
-            const auto& loadedSample = generatedBanks[static_cast<size_t> (juce::jlimit (0, 5, renderParams.sampleBank))];
-            if (loadedSample.getNumSamples() <= 1)
-                return 0.0f;
-            const auto totalSamples = loadedSample.getNumSamples();
-            const auto loopStart = juce::jlimit (0, totalSamples - 1, juce::roundToInt (renderParams.sampleStart * static_cast<float> (totalSamples - 1)));
-            const auto loopEnd = juce::jlimit (loopStart + 1, totalSamples, juce::roundToInt (renderParams.sampleEnd * static_cast<float> (totalSamples)));
-            if (samplePos < static_cast<float> (loopStart) || samplePos >= static_cast<float> (loopEnd))
-                samplePos = static_cast<float> (loopStart);
+            const auto indexA = juce::jlimit (loopStart, loopEnd - 1, static_cast<int> (position));
+            const auto indexB = (indexA + 1 < loopEnd) ? (indexA + 1) : loopStart;
+            const auto alpha = position - static_cast<float> (indexA);
+            const auto sampleA = loadedSample.getSample (0, indexA);
+            const auto sampleB = loadedSample.getSample (0, indexB);
+            return juce::jmap (alpha, sampleA, sampleB);
+        };
 
-            auto interpolatedLoadedSampleAt = [&] (float position) -> float
-            {
-                const auto indexA = juce::jlimit (loopStart, loopEnd - 1, static_cast<int> (position));
-                const auto indexB = (indexA + 1 < loopEnd) ? (indexA + 1) : loopStart;
-                const auto alpha = position - static_cast<float> (indexA);
-                const auto sampleA = loadedSample.getSample (0, indexA);
-                const auto sampleB = loadedSample.getSample (0, indexB);
-                return juce::jmap (alpha, sampleA, sampleB);
-            };
+        auto sample = interpolatedLoadedSampleAt (samplePos);
+        const auto loopLength = juce::jmax (1, loopEnd - loopStart);
+        const auto crossfadeSamples = juce::jlimit (16, 256, loopLength / 3);
+        const auto distanceToLoopEnd = static_cast<float> (loopEnd) - samplePos;
 
-            auto sample = interpolatedLoadedSampleAt (samplePos);
-            const auto loopLength = juce::jmax (1, loopEnd - loopStart);
-            const auto crossfadeSamples = juce::jlimit (16, 256, loopLength / 3);
-            const auto distanceToLoopEnd = static_cast<float> (loopEnd) - samplePos;
-
-            if (crossfadeSamples > 0 && distanceToLoopEnd <= static_cast<float> (crossfadeSamples))
-            {
-                const auto wrappedPosition = static_cast<float> (loopStart)
-                                             + (static_cast<float> (crossfadeSamples) - distanceToLoopEnd);
-                const auto headSample = interpolatedLoadedSampleAt (wrappedPosition);
-                const auto blend = juce::jlimit (0.0f, 1.0f, 1.0f - (distanceToLoopEnd / static_cast<float> (crossfadeSamples)));
-                sample = juce::jmap (blend, sample, headSample);
-            }
-
-            const auto playbackRatio = juce::jlimit (0.125f, 8.0f, baseFreq / 261.6256f);
-            samplePos += playbackRatio;
-            if (samplePos >= static_cast<float> (loopEnd))
-            {
-                const auto wrappedOffset = std::fmod (samplePos - static_cast<float> (loopStart), static_cast<float> (loopLength));
-                samplePos = static_cast<float> (loopStart) + wrappedOffset;
-            }
-            return sample;
+        if (crossfadeSamples > 0 && distanceToLoopEnd <= static_cast<float> (crossfadeSamples))
+        {
+            const auto wrappedPosition = static_cast<float> (loopStart)
+                                         + (static_cast<float> (crossfadeSamples) - distanceToLoopEnd);
+            const auto headSample = interpolatedLoadedSampleAt (wrappedPosition);
+            const auto blend = juce::jlimit (0.0f, 1.0f, 1.0f - (distanceToLoopEnd / static_cast<float> (crossfadeSamples)));
+            sample = juce::jmap (blend, sample, headSample);
         }
-        case OscType::sine:
-        default:
-            return std::sin (twoPi * phase);
+
+        const auto playbackRatio = juce::jlimit (0.125f, 8.0f, baseFreq / 261.6256f);
+        samplePos += playbackRatio;
+        if (samplePos >= static_cast<float> (loopEnd))
+        {
+            const auto wrappedOffset = std::fmod (samplePos - static_cast<float> (loopStart), static_cast<float> (loopLength));
+            samplePos = static_cast<float> (loopStart) + wrappedOffset;
+        }
+        return sample;
     }
+
+    // Integrate a 2:1 FM pair in phase space. The bounded modulation
+    // index is independent of register and cannot detune a stacked voice.
+    const auto offset = fmIndex > 0.0f ? -fmIndex * std::sin (2.0f * twoPi * phase) : 0.0f;
+    const auto position = wrapCycle (phase + offset / (1.0f + syncAmount));
+    const auto width = juce::jlimit (0.05f, 0.95f, pulseWidth);
+    if (syncAmount <= 0.0f || type == OscType::noise)
+        return waveformAt (position, baseFreq, type, width, beatPhase);
+    const float ratio = juce::jmin (1.0f + syncAmount, 0.48f / increment);
+    const float slave = wrapCycle (phase * ratio + offset);
+    // Retain a fundamental at high integer ratios. Advance the hypersaw
+    // beat clock only once for each output sample.
+    float slaveBeat = beatPhase;
+    const float masterSample = waveformAt (position, baseFreq, type, width, beatPhase);
+    const float slaveSample = waveformAt (slave, baseFreq * ratio, type, width, slaveBeat);
+    return masterSample + 0.44f * (slaveSample - masterSample);
 }
 
 float AdvancedVSTiAudioProcessor::basicOscSample (float& phase, float frequency, OscType type, float pulseWidth, float& beatPhase)
 {
-    const auto increment = frequency / static_cast<float> (currentSampleRate);
-    const auto clampedPulseWidth = juce::jlimit (0.05f, 0.95f, pulseWidth);
-    phase = wrapCycle (phase + increment);
+    phase = wrapCycle (phase + frequency / static_cast<float> (currentSampleRate));
+    return waveformAt (phase, frequency, type, pulseWidth, beatPhase);
+}
 
+float AdvancedVSTiAudioProcessor::waveformAt (float phase, float frequency, OscType type, float clampedPulseWidth, float& beatPhase)
+{
+    const auto increment = frequency / static_cast<float> (currentSampleRate);
     switch (type)
     {
-        case OscType::saw: return (2.0f * phase) - 1.0f;
-        case OscType::square: return phase < clampedPulseWidth ? 1.0f : -1.0f;
+        case OscType::saw:
+            return 2.0f * phase - 1.0f - stepCorrection (phase, increment);
+        case OscType::square:
+            return (phase < clampedPulseWidth ? 1.0f : -1.0f)
+                 + stepCorrection (phase, increment)
+                 - stepCorrection (wrapCycle (phase - clampedPulseWidth), increment);
         case OscType::noise: return random.nextFloat() * 2.0f - 1.0f;
         case OscType::hypersaw: return hypersawSample (phase, increment, clampedPulseWidth, beatPhase);
         case OscType::wavetableFormant: return wavetableOscSample (phase, frequency, clampedPulseWidth, 0);
@@ -3958,6 +4308,7 @@ void AdvancedVSTiAudioProcessor::applyPendingUiActions (juce::MidiBuffer& midiMe
 {
     auto releaseAllNotes = [this] (bool hardKill)
     {
+        resetExpression();
         heldNotes.clearQuick();
         resetArpState();
         keyboardState.reset();
@@ -4429,7 +4780,17 @@ float AdvancedVSTiAudioProcessor::renderExternalPadVoiceSample (VoiceState& voic
     const auto alpha = static_cast<float> (voice.externalSamplePosition - static_cast<double> (indexA));
     const auto sampleA = sampleData->audio.getSample (0, indexA);
     const auto sampleB = sampleData->audio.getSample (0, indexB);
-    const auto output = juce::jmap (alpha, sampleA, sampleB);
+    auto output = juce::jmap (alpha, sampleA, sampleB);
+    if (voice.padFilter >= 0)
+    {
+        const auto* src = sampleData->audio.getReadPointer (0);
+        const auto& kernel = padCatalogue->kernels[(size_t) voice.padFilter][(size_t) juce::roundToInt (alpha * 64.0f)];
+        const int left = indexA - 11;
+        const int first = juce::jmax (0, -left), last = juce::jmin (24, totalSamples - left);
+        output = 0.0f;
+        for (int i = first; i < last; ++i)
+            output += kernel.taps[i] * src[left + i];
+    }
     const auto padIndex = juce::jlimit (0, vecPadCount - 1, voice.externalPadIndex);
     const auto sustainTime = juce::jmax (0.0f, renderParams.externalPadSustainTimes[static_cast<size_t> (padIndex)]);
     const auto releaseTime = juce::jmax (0.0f, renderParams.externalPadReleaseTimes[static_cast<size_t> (padIndex)]);
@@ -4445,7 +4806,8 @@ float AdvancedVSTiAudioProcessor::renderExternalPadVoiceSample (VoiceState& voic
     }
     else if (voice.noteAge > sustainTime)
     {
-        envelope = juce::jlimit (0.0f, 1.0f, 1.0f - ((voice.noteAge - sustainTime) / releaseTime));
+        const auto progress = juce::jlimit (0.0f, 1.0f, (voice.noteAge - sustainTime) / releaseTime);
+        envelope = renderParams.logEnv ? renderParams.contour.tail (progress) : 1.0f - progress;
         if (envelope <= 0.0f)
         {
             voice.active = false;
@@ -4453,9 +4815,12 @@ float AdvancedVSTiAudioProcessor::renderExternalPadVoiceSample (VoiceState& voic
         }
     }
 
-    const auto increment = juce::jlimit (0.125, 8.0, sampleData->sampleRate / currentSampleRate);
-
-    voice.externalSamplePosition += increment;
+    if (voice.padAttackPhase < 1.0f)
+    {
+        envelope *= renderParams.logEnv ? renderParams.contour.attack (voice.padAttackPhase) : voice.padAttackPhase;
+        voice.padAttackPhase += voice.padAttackRate;
+    }
+    voice.externalSamplePosition += voice.padStep;
     voice.noteAge += 1.0f / static_cast<float> (currentSampleRate);
     if (voice.externalSamplePosition >= static_cast<double> (totalSamples))
         voice.active = false;
@@ -4575,18 +4940,27 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
 
     const auto ampInput = voice.ampEnv.getNextSample();
     const auto filterInput = voice.filterEnv.getNextSample();
-    const bool curveChanged = voice.lastCurve != params.envCurve;
-    if (curveChanged || voice.lastAmpInput != ampInput)
+    if (voice.ampEnv.isLog())
     {
-        voice.lastAmpInput = ampInput;
-        voice.shapedAmp = shapedEnv (ampInput, params.envCurve);
+        voice.shapedAmp = ampInput;
+        voice.shapedFilter = filterInput;
+        voice.lastAmpInput = voice.lastFilterInput = -1.0f;
     }
-    if (curveChanged || voice.lastFilterInput != filterInput)
+    else
     {
-        voice.lastFilterInput = filterInput;
-        voice.shapedFilter = shapedEnv (filterInput, params.envCurve);
+        const bool curveChanged = voice.lastCurve != params.envCurve;
+        if (curveChanged || voice.lastAmpInput != ampInput)
+        {
+            voice.lastAmpInput = ampInput;
+            voice.shapedAmp = MusicalContour::classic (ampInput, params.envCurve);
+        }
+        if (curveChanged || voice.lastFilterInput != filterInput)
+        {
+            voice.lastFilterInput = filterInput;
+            voice.shapedFilter = MusicalContour::classic (filterInput, params.envCurve);
+        }
+        voice.lastCurve = params.envCurve;
     }
-    voice.lastCurve = params.envCurve;
     const auto ampEnv = voice.shapedAmp;
     const auto filtEnv = voice.shapedFilter;
 
@@ -4745,19 +5119,22 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         }
     }
 
-    if (params.portamentoTime > 0.0001f)
-    {
-        const auto glideCoeff = 1.0f - std::exp (-1.0f / juce::jmax (1.0f, static_cast<float> (currentSampleRate) * params.portamentoTime));
-        voice.currentMidiNote += (voice.targetMidiNote - voice.currentMidiNote) * glideCoeff;
-    }
+    if (voice.glideRemaining > 0)
+        voice.currentMidiNote = voice.targetMidiNote - voice.glideStep * static_cast<float> (--voice.glideRemaining);
+    else if (params.glideMode == 3 && params.vintageGlideCoefficient > 0.0f)
+        voice.currentMidiNote += (voice.targetMidiNote - voice.currentMidiNote) * params.vintageGlideCoefficient;
     else
+        voice.currentMidiNote = voice.targetMidiNote;
+    auto soundingMidiNote = voice.currentMidiNote + pitchNow;
+    const auto vibratoTime = static_cast<float> (voice.vibratoAge) / static_cast<float> (currentSampleRate);
+    if (vibratoTime < 5.0f) ++voice.vibratoAge;
+    if (depthNow > 0.0f && vibratoTime >= params.vibratoDelay)
     {
-        voice.currentMidiNote = voice.targetMidiNote >= 0.0f ? voice.targetMidiNote
-                                                             : static_cast<float> (voice.midiNote);
+        const float wet = params.vibratoFadeRate > 0.0f
+            ? juce::jmin (1.0f, (vibratoTime - params.vibratoDelay) * params.vibratoFadeRate) : 1.0f;
+        soundingMidiNote += depthNow * wet * std::sin (twoPi * voice.vibratoPhase);
+        voice.vibratoPhase = wrapCycle (voice.vibratoPhase + params.vibratoStep);
     }
-
-    const auto soundingMidiNote = voice.currentMidiNote >= 0.0f ? voice.currentMidiNote
-                                                                 : static_cast<float> (voice.midiNote);
     float multisamplePitchSemitones = voiceMod.osc1Pitch;
     if constexpr (buildFlavor() == InstrumentFlavor::saxophone)
     {
@@ -4802,7 +5179,9 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     }
     else
     {
-        const auto fm = fmOperator (voice, baseHz, juce::jmax (0.0f, params.fmAmount + voiceMod.fmAmount));
+        const auto fm = params.fmEnabled ? juce::jmax (0.0f, params.fmAmount + voiceMod.fmAmount) : 0.0f;
+        const auto fmIndex = 0.28f * fm / (fm + 650.0f);
+        const auto sync = params.syncEnabled ? juce::jlimit (0.0f, 4.0f, params.syncAmount + voiceMod.syncAmount) : 0.0f;
         const auto osc1Shape = juce::jlimit (0.05f, 0.95f, params.osc1PulseWidth + voiceMod.pulseWidth + voiceMod.shape);
 
         for (int i = 0; i < params.unisonVoices; ++i)
@@ -4811,19 +5190,21 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
                                 * juce::jlimit (0.0f, 0.25f, params.detune + voiceMod.detune);
             const auto osc1Pitch = params.osc1Semitone + params.osc1Detune + spread;
             s += oscSampleForState (voice.unisonPhases[static_cast<size_t> (i)],
-                                    voice.unisonSyncPhases[static_cast<size_t> (i)],
                                     voice.unisonSamplePositions[static_cast<size_t> (i)],
-                                    baseHz * (voiceMod.detune == 0.0f ? params.ratios[(size_t) i] : std::pow (2.0f, osc1Pitch / 12.0f)) + fm,
-                                    params.oscType,
-                                    juce::jlimit (0.0f, 4.0f, params.syncAmount + voiceMod.syncAmount),
+                                    baseHz * (voiceMod.detune == 0.0f ? params.ratios[(size_t) i] : std::pow (2.0f, osc1Pitch / 12.0f)),
+                                    params.oscType, sync, fmIndex,
                                     osc1Shape, voice.sawBeatPhase[(size_t) i]);
         }
 
         s /= static_cast<float> (params.unisonVoices);
-        voice.phase = voice.unisonPhases[0];
-        voice.syncPhase = voice.unisonSyncPhases[0];
+        // Keep derived harmonics at the nominal key, not the lowest detuned
+        // member. The lower octave must run its own complete cycle.
+        voice.phase = params.unisonVoices == 1 ? voice.unisonPhases[0]
+            : wrapCycle (voice.phase + baseHz / static_cast<float> (currentSampleRate));
         voice.samplePos = voice.unisonSamplePositions[0];
     }
+    if constexpr (buildFlavor() != InstrumentFlavor::advanced && ! isDrumFlavor())
+        voice.subPhase = wrapCycle (voice.subPhase + 0.5f * baseHz / static_cast<float> (currentSampleRate));
 
     if constexpr (buildFlavor() == InstrumentFlavor::bassSynth)
     {
@@ -4831,7 +5212,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         const auto sub = std::sin (twoPi * voice.auxPhase);
         const auto squareSub = voice.auxPhase < 0.5f ? 1.0f : -1.0f;
         s = (s * 0.76f) + (sub * 0.18f) + (squareSub * 0.08f);
-        s = smoothTowards (s, 0.11f, voice.toneState);
+        s = smoothTowards (s, params.oscTone, voice.toneState);
         s = softSaturate (s * 1.18f) * 0.9f;
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::stringSynth)
@@ -4842,7 +5223,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         const auto ensembleA = std::sin (twoPi * wrapCycle (voice.phase + driftA));
         const auto ensembleB = std::sin (twoPi * std::fmod ((voice.phase * 1.004f) + driftB + 0.17f, 1.0f));
         s = (s * 0.74f) + (ensembleA * 0.14f) + (ensembleB * 0.12f);
-        s = smoothTowards (s, 0.04f, voice.toneState);
+        s = smoothTowards (s, params.oscTone, voice.toneState);
         s = softSaturate (s * 1.08f) * 0.9f;
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::leadSynth)
@@ -4860,7 +5241,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         const auto driftA = std::sin (twoPi * voice.auxPhase) * 0.007f;
         const auto driftB = std::sin (twoPi * wrapCycle (voice.auxPhase + 0.31f)) * 0.01f;
         const auto wideA = std::sin (twoPi * wrapCycle (voice.phase + driftA));
-        const auto wideB = std::sin (twoPi * wrapCycle ((voice.phase * 0.5f) + driftB + 0.23f));
+        const auto wideB = std::sin (twoPi * wrapCycle (voice.subPhase + driftB + 0.23f));
         s = (s * 0.72f) + (wideA * 0.12f) + (wideB * params.padBody);
         s = smoothTowards (s, params.padAir, voice.toneState);
         s = softSaturate (s * 1.04f) * 0.88f;
@@ -4870,13 +5251,13 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         const auto attackNoise = (random.nextFloat() * 2.0f - 1.0f) * 0.08f * std::exp (-voice.noteAge * 80.0f);
         const auto body = std::sin (twoPi * std::fmod ((voice.phase * 1.01f) + 0.13f, 1.0f)) * 0.12f * std::exp (-voice.noteAge * 2.8f);
         s = (s * 0.8f) + body + attackNoise;
-        s = smoothTowards (s, 0.12f, voice.toneState);
+        s = smoothTowards (s, params.oscTone, voice.toneState);
         s = softSaturate (s * 1.16f) * 0.9f;
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::sampler)
     {
         const auto glue = smoothTowards (s, 0.09f, voice.toneState);
-        const auto body = std::sin (twoPi * std::fmod (voice.phase * 0.5f, 1.0f)) * 0.08f;
+        const auto body = std::sin (twoPi * voice.subPhase) * 0.08f;
         s = (s * 0.88f) + (glue * 0.1f) + body;
         s = softSaturate (s * 1.08f) * 0.95f;
     }
@@ -4885,7 +5266,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         voice.auxPhase = std::fmod (voice.auxPhase + (5.2f / static_cast<float> (currentSampleRate)), 1.0f);
         if (useInstrumentMultisample)
         {
-            const auto body = std::sin (twoPi * std::fmod ((voice.phase * 0.5f) + (voice.auxPhase * 0.02f), 1.0f))
+            const auto body = std::sin (twoPi * std::fmod (voice.subPhase + (voice.auxPhase * 0.02f), 1.0f))
                               * (0.018f + voice.velocity * 0.01f) * std::exp (-voice.noteAge * 1.6f);
             const auto air = smoothTowards (s, 0.015f, voice.colourState) * 0.04f;
             s = smoothTowards ((s * 0.98f) + body + air, 0.02f, voice.toneState);
@@ -4894,7 +5275,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         else
         {
             const auto hammer = (random.nextFloat() * 2.0f - 1.0f) * 0.06f * std::exp (-voice.noteAge * 72.0f);
-            const auto body = std::sin (twoPi * std::fmod ((voice.phase * 0.5f) + (voice.auxPhase * 0.03f), 1.0f))
+            const auto body = std::sin (twoPi * std::fmod (voice.subPhase + (voice.auxPhase * 0.03f), 1.0f))
                               * (0.08f + voice.velocity * 0.04f) * std::exp (-voice.noteAge * 1.9f);
             s = smoothTowards ((s * 0.9f) + body + hammer, 0.055f, voice.toneState);
             s = softSaturate (s * (1.04f + voice.velocity * 0.12f)) * 0.94f;
@@ -4971,7 +5352,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         voice.auxPhase = std::fmod (voice.auxPhase + ((expressiveBank ? 6.0f : 5.4f) / static_cast<float> (currentSampleRate)), 1.0f);
         const auto vibrato = std::sin (twoPi * voice.auxPhase) * (0.0014f + voice.velocity * (expressiveBank ? 0.0052f : 0.0036f)) * vibratoRamp;
         const auto singing = std::sin (twoPi * std::fmod ((voice.phase * 2.01f) + vibrato, 1.0f)) * (expressiveBank ? 0.14f : 0.1f);
-        const auto body = std::sin (twoPi * std::fmod ((voice.phase * 0.5f) + (voice.auxPhase * 0.02f), 1.0f)) * (sectionBank ? 0.11f : 0.08f);
+        const auto body = std::sin (twoPi * std::fmod (voice.subPhase + (voice.auxPhase * 0.02f), 1.0f)) * (sectionBank ? 0.11f : 0.08f);
         const auto releaseSigh = releaseHint * (0.03f + (sectionBank ? 0.02f : 0.0f));
         if (useInstrumentMultisample)
         {
@@ -5028,7 +5409,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         const auto chiff = (random.nextFloat() * 2.0f - 1.0f)
                            * (airyBank ? 0.24f : (breathyBank ? 0.14f : 0.1f))
                            * std::exp (-voice.noteAge * (airyBank ? 52.0f : 38.0f));
-        const auto warmth = std::sin (twoPi * std::fmod ((voice.phase * 0.5f) + 0.17f, 1.0f)) * (warmBank ? 0.08f : 0.04f);
+        const auto warmth = std::sin (twoPi * std::fmod (voice.subPhase + 0.17f, 1.0f)) * (warmBank ? 0.08f : 0.04f);
         const auto releaseBreath = releaseHint * (breathyBank ? 0.05f : 0.035f);
         if (useInstrumentMultisample)
         {
@@ -5136,7 +5517,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
                                            pickBank ? 0.18f : 0.1f,
                                            voice.colourState);
         const auto stringNoise = voice.colourState * std::exp (-voice.noteAge * (pickBank ? 44.0f : 58.0f));
-        const auto sub = std::sin (twoPi * std::fmod ((voice.phase * 0.5f) + (roundBank ? voice.auxPhase * 0.02f : 0.0f), 1.0f))
+        const auto sub = std::sin (twoPi * std::fmod (voice.subPhase + (roundBank ? voice.auxPhase * 0.02f : 0.0f), 1.0f))
                          * (roundBank ? 0.18f : 0.14f);
         const auto thump = std::sin (twoPi * std::fmod ((voice.phase * 0.25f) + 0.07f, 1.0f))
                            * (roundBank ? 0.11f : 0.08f)
@@ -5185,7 +5566,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         voice.colourState = smoothTowards ((random.nextFloat() * 2.0f - 1.0f) * (gospelBank ? 0.03f : 0.02f), 0.02f, voice.colourState);
         const auto leakage = voice.colourState * (gospelBank ? 0.03f : 0.02f);
         const auto keyClick = (random.nextFloat() * 2.0f - 1.0f) * (cathedralBank ? 0.03f : 0.05f) * std::exp (-voice.noteAge * (cathedralBank ? 70.0f : 95.0f));
-        const auto pipeBody = cathedralBank ? std::sin (twoPi * std::fmod ((voice.phase * 0.5f) + 0.29f, 1.0f)) * 0.08f : 0.0f;
+        const auto pipeBody = cathedralBank ? std::sin (twoPi * std::fmod (voice.subPhase + 0.29f, 1.0f)) * 0.08f : 0.0f;
         const auto chorusVoice = std::sin (twoPi * std::fmod ((voice.phase * 1.98f)
                                                               + (rotorQuad * (0.015f + chorusMacro * 0.065f)),
                                                              1.0f))
@@ -5223,43 +5604,38 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::acid303)
     {
-        const auto saw = (2.0f * voice.phase) - 1.0f;
-        const auto square = voice.phase < 0.5f ? 1.0f : -1.0f;
-        const auto waveform = params.oscType == OscType::square ? square : saw;
-        const auto squelch = std::sin (twoPi * std::fmod ((voice.phase * 2.05f) + (voice.fmPhase * 0.07f), 1.0f));
+        const auto squelch = std::sin (twoPi * voice.phase * 2.0f);
         const auto accent = juce::jlimit (0.75f, 1.35f, 0.75f + (voice.velocity * 0.85f));
         const auto notePush = std::exp (-voice.noteAge * 7.2f);
         const auto grip = juce::jmap (juce::jlimit (0.0f, 1.0f, params.fmAmount / 1000.0f), 0.14f, 0.62f);
-        s = (waveform * 0.86f) + (squelch * grip * notePush);
-        s += std::sin (twoPi * std::fmod (voice.phase * 0.5f, 1.0f)) * 0.05f;
-        s = smoothTowards (s, 0.14f, voice.toneState);
+        s = (s * 0.86f) + (squelch * grip * notePush);
+        s += std::sin (twoPi * voice.subPhase) * 0.05f;
+        s = smoothTowards (s, params.oscTone, voice.toneState);
         s = softSaturate (s * (1.45f + (params.resonance * 0.42f))) * 0.92f * accent;
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::advanced)
     {
         const auto osc2Shape = juce::jlimit (0.05f, 0.95f, params.osc2PulseWidth + voiceMod.pulseWidth + voiceMod.shape);
         const auto osc3Shape = juce::jlimit (0.05f, 0.95f, params.osc3PulseWidth + (voiceMod.shape * 0.75f));
-        const auto osc2Ratio = std::pow (2.0f, (params.osc2Semitone + params.osc2Detune + voiceMod.osc23Pitch) / 12.0f);
-        const auto osc2Hz = juce::jlimit (20.0f, 18000.0f, baseHz * osc2Ratio);
-        const auto osc3Ratio = std::pow (2.0f, (params.osc3Semitone + params.osc3Detune + voiceMod.osc23Pitch) / 12.0f);
-        const auto osc3Hz = juce::jlimit (10.0f, 12000.0f, baseHz * osc3Ratio);
+        // An OSC 1-only pitch route must not move OSC 2 and the sub.
+        const float secondaries = voiceMod.osc23Pitch == 0.0f ? voice.pitchHz
+            : voice.pitchHz * std::exp2 (voiceMod.osc23Pitch / 12.0f);
+        const auto osc2Hz = juce::jlimit (1.0f, 18000.0f, secondaries * params.osc2Ratio);
+        const auto osc3Hz = juce::jlimit (1.0f, 12000.0f, secondaries * params.osc3Ratio);
         const auto osc2 = basicOscSample (voice.osc2Phase, osc2Hz, static_cast<OscType> (params.osc2Type), osc2Shape, voice.sawBeatPhase[maxUnisonOscillators]);
         const auto sub = basicOscSample (voice.subPhase, osc3Hz, static_cast<OscType> (params.osc3Type), osc3Shape, voice.sawBeatPhase[maxUnisonOscillators + 1]);
         const auto ring = (s * osc2) * juce::jlimit (0.0f, 1.0f, params.ringModAmount + voiceMod.ringModAmount);
         const auto noiseBed = (random.nextFloat() * 2.0f - 1.0f) * juce::jlimit (0.0f, 1.2f, params.noiseLevel + voiceMod.noiseVolume);
         const auto oscBlend = juce::jlimit (0.0f, 1.0f, params.osc2Mix + voiceMod.osc2Mix);
-        const auto fmGrip = juce::jlimit (0.0f, 1.0f, (params.fmAmount + voiceMod.fmAmount) / 1000.0f);
-        const auto syncEdge = std::sin (twoPi * std::fmod ((voice.phase * (2.0f + juce::jlimit (0.0f, 4.0f, params.syncAmount + voiceMod.syncAmount) * 0.8f))
-                                                           + (voice.osc2Phase * 0.37f), 1.0f));
         const auto oscDrive = juce::jlimit (0.0f, 2.0f, 1.0f + voiceMod.oscVolume);
         const auto filterGain = juce::jlimit (0.2f, 2.2f, 1.0f + voiceMod.filterGain);
         const auto subLevel = juce::jlimit (0.0f, 1.2f, params.subOscLevel + voiceMod.subOscVolume);
 
         s = (s * (1.0f - oscBlend * 0.75f)) + (osc2 * oscBlend);
         s *= oscDrive;
-        s += (sub * (params.osc3Enabled ? subLevel : 0.0f)) + noiseBed + ring + (syncEdge * fmGrip * 0.22f);
+        s += (sub * (params.osc3Enabled ? subLevel : 0.0f)) + noiseBed + ring;
         s *= filterGain;
-        s = smoothTowards (s, 0.08f + (params.reverbMix * 0.02f), voice.toneState);
+        s = smoothTowards (s, params.oscTone, voice.toneState);
         const auto driven = s * (1.2f + (params.fxIntensity * 0.3f));
         switch (juce::jlimit (0, 3, params.saturationType))
         {
@@ -5325,7 +5701,17 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
         renderParams.polyphony = juce::jlimit (1, voiceLimitForFlavor(), paramIndex (apvts, "POLYPHONY"));
     else
         renderParams.polyphony = voiceLimitForFlavor();
-    renderParams.unisonVoices = juce::jlimit (1, maxUnisonForFlavor(), paramIndex (apvts, "UNISON"));
+    if constexpr (maxUnisonForFlavor() > 1)
+        renderParams.unisonVoices = juce::jlimit (1, maxUnisonForFlavor(), paramIndex (apvts, "UNISON"));
+    else
+        renderParams.unisonVoices = 1;
+    if constexpr (supportsStack())
+    {
+        const auto stack = paramIndex (apvts, "STACKVOICES");
+        if (stack > 0)
+            renderParams.unisonVoices = juce::jmin (maxUnisonOscillators, stack);
+        renderParams.stackPhase = stack > 1 ? paramValue (apvts, "STACKPHASE") : 0.0f;
+    }
     renderParams.lfo1Shape = paramIndex (apvts, "LFO1SHAPE");
     renderParams.lfo2Shape = paramIndex (apvts, "LFO2SHAPE");
     renderParams.lfo3Shape = 0;
@@ -5366,14 +5752,29 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
         renderParams.masterLevel = paramValue (apvts, "MASTERLEVEL");
 
     renderParams.detune = paramValue (apvts, "DETUNE");
-    renderParams.portamentoTime = buildFlavor() == InstrumentFlavor::advanced ? paramValue (apvts, "PORTAMENTO") : 0.0f;
+    if constexpr (! isDrumFlavor())
+    {
+        renderParams.portamentoTime = paramValue (apvts, "PORTAMENTO");
+        renderParams.glideMode = paramIndex (apvts, "GLIDEMODE");
+        renderParams.glideSamples = juce::roundToInt (currentSampleRate * renderParams.portamentoTime);
+        renderParams.vintageGlideCoefficient = renderParams.glideMode == 3 && renderParams.glideSamples > 0
+            ? 1.0f - std::exp (-1.0f / static_cast<float> (renderParams.glideSamples)) : 0.0f;
+        renderParams.vibratoStep = paramValue (apvts, "VIBRATE") / static_cast<float> (currentSampleRate);
+        renderParams.vibratoDepth = paramValue (apvts, "VIBDEPTH") * 0.01f;
+        renderParams.wheelDepth = paramValue (apvts, "WHEELDEPTH") * 0.01f;
+        renderParams.vibratoDelay = paramValue (apvts, "VIBDELAY");
+        const auto fade = paramValue (apvts, "VIBFADE");
+        renderParams.vibratoFadeRate = fade > 0.0f ? 1.0f / fade : 0.0f;
+        renderParams.pitchOffset = paramValue (apvts, "PITCHOFFSET");
+        renderParams.bendRange = paramValue (apvts, "BENDRANGE");
+    }
     if constexpr (buildFlavor() == InstrumentFlavor::advanced)
     {
-        const auto fmEnabled = paramValue (apvts, "FMENABLE") >= 0.5f;
-        const auto syncEnabled = paramValue (apvts, "SYNCENABLE") >= 0.5f;
+        renderParams.fmEnabled = paramValue (apvts, "FMENABLE") >= 0.5f;
+        renderParams.syncEnabled = paramValue (apvts, "SYNCENABLE") >= 0.5f;
         const auto ringModEnabled = paramValue (apvts, "RINGMODENABLE") >= 0.5f;
-        renderParams.fmAmount = fmEnabled ? paramValue (apvts, "FMAMOUNT") : 0.0f;
-        renderParams.syncAmount = syncEnabled ? paramValue (apvts, "SYNC") : 0.0f;
+        renderParams.fmAmount = renderParams.fmEnabled ? paramValue (apvts, "FMAMOUNT") : 0.0f;
+        renderParams.syncAmount = renderParams.syncEnabled ? paramValue (apvts, "SYNC") : 0.0f;
         renderParams.ringModAmount = ringModEnabled ? paramValue (apvts, "RINGMOD") : 0.0f;
     }
     else
@@ -5395,7 +5796,8 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
     renderParams.osc2Mix = paramValue (apvts, "OSC2MIX");
     renderParams.subOscLevel = paramValue (apvts, "SUBOSCLEVEL");
     renderParams.osc3Enabled = true;
-    renderParams.monoEnabled = false;
+    if constexpr (! isDrumFlavor() && voiceLimitForFlavor() > 1)
+        renderParams.monoEnabled = paramValue (apvts, "MONOENABLE") >= 0.5f;
     if constexpr (buildFlavor() == InstrumentFlavor::advanced)
     {
         renderParams.arpEnabled = paramValue (apvts, "ARPENABLE") >= 0.5f;
@@ -5409,17 +5811,34 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
         renderParams.filter2Enabled = paramValue (apvts, "FILTER2ENABLE") >= 0.5f;
         renderParams.osc3Type = paramIndex (apvts, "OSC3TYPE");
         renderParams.osc3Enabled = paramValue (apvts, "OSC3ENABLE") >= 0.5f;
-        renderParams.monoEnabled = paramValue (apvts, "MONOENABLE") >= 0.5f;
         renderParams.osc1Semitone = paramValue (apvts, "OSC1SEMITONE");
         renderParams.osc1Detune = paramValue (apvts, "OSC1DETUNE");
         renderParams.osc1PulseWidth = paramValue (apvts, "OSC1PW");
         renderParams.osc2PulseWidth = paramValue (apvts, "OSC2PW");
         renderParams.osc3Semitone = paramValue (apvts, "OSC3SEMITONE");
         renderParams.osc3Detune = paramValue (apvts, "OSC3DETUNE");
+        renderParams.osc2Ratio = std::exp2 ((renderParams.osc2Semitone + renderParams.osc2Detune) / 12.0f);
+        renderParams.osc3Ratio = std::exp2 ((renderParams.osc3Semitone + renderParams.osc3Detune) / 12.0f);
         renderParams.osc3PulseWidth = paramValue (apvts, "OSC3PW");
     }
     renderParams.noiseLevel = paramValue (apvts, "NOISELEVEL");
+    if constexpr (hasOscTone())
+    {
+        constexpr float original = buildFlavor() == InstrumentFlavor::stringSynth ? 0.04f
+            : buildFlavor() == InstrumentFlavor::bassSynth ? 0.11f
+            : buildFlavor() == InstrumentFlavor::pluckSynth ? 0.12f
+            : buildFlavor() == InstrumentFlavor::acid303 ? 0.14f : 0.08f;
+        const auto brightness = paramValue (apvts, "OSCTONE");
+        const auto a = original + brightness * (1.0f - original);
+        renderParams.oscTone = brightness == 0.0f || currentSampleRate <= 0.0
+            ? original : 1.0f - std::pow (1.0f - a, static_cast<float> (48000.0 / currentSampleRate));
+    }
     renderParams.envCurve = paramValue (apvts, "ENVCURVE");
+    if constexpr (! isSynthDrumFlavor())
+    {
+        renderParams.logEnv = paramValue (apvts, "LOGENV") >= 0.5f;
+        renderParams.contour.set (renderParams.envCurve);
+    }
     renderParams.cutoff = paramValue (apvts, "CUTOFF");
     renderParams.cutoff2 = paramValue (apvts, "CUTOFF2");
     renderParams.resonance = paramValue (apvts, "RESONANCE");
@@ -5628,6 +6047,7 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             // strikes in this same block must start at full gain.
             if (wasPlaying && !position->getIsPlaying())
             {
+                resetExpression();
                 heldNotes.clearQuick();
                 resetArpState();
                 for (auto& voice : voices)
@@ -5649,30 +6069,21 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     applyPendingUiActions (midiMessages, buffer.getNumSamples());
     keyboardState.processNextMidiBuffer (midiMessages, 0, buffer.getNumSamples(), true);
 
-    bool bypassFilter = false;
-    if constexpr (supportsOffFilterChoice())
+    const int mode1 = renderParams.filterType - (supportsOffFilterChoice() ? 1 : 0);
+    const int mode2 = renderParams.filter2Type;
+    const bool bypassFilter = mode1 < 0;
+    const float maxCutoff = juce::jmin (20000.0f, static_cast<float> (currentSampleRate) * 0.475f);
+    // JUCE's TPT filter has LP, BP and HP outputs. A fourth enum value
+    // silently falls back to LP. Derive notch from the BP output below.
+    const auto tptType = [] (int mode)
     {
-        bypassFilter = renderParams.filterType == 0;
-        if (! bypassFilter)
-        {
-            const auto filterMode = juce::jlimit (0, 3, renderParams.filterType - 1);
-            leftFilter.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (filterMode));
-            rightFilter.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (filterMode));
-            leftFilterCascade.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (filterMode));
-            rightFilterCascade.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (filterMode));
-        }
-    }
-    else
-    {
-        leftFilter.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (renderParams.filterType));
-        rightFilter.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (renderParams.filterType));
-        leftFilterCascade.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (renderParams.filterType));
-        rightFilterCascade.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (renderParams.filterType));
-        leftFilter2.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (juce::jlimit (0, 3, renderParams.filter2Type)));
-        rightFilter2.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (juce::jlimit (0, 3, renderParams.filter2Type)));
-        leftFilter2Cascade.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (juce::jlimit (0, 3, renderParams.filter2Type)));
-        rightFilter2Cascade.setType (static_cast<juce::dsp::StateVariableTPTFilterType> (juce::jlimit (0, 3, renderParams.filter2Type)));
-    }
+        using T = juce::dsp::StateVariableTPTFilterType;
+        return mode == 1 || mode == 3 ? T::bandpass : mode == 2 ? T::highpass : T::lowpass;
+    };
+    leftFilter.setType (tptType (mode1));
+    leftFilterCascade.setType (tptType (mode1));
+    leftFilter2.setType (tptType (mode2));
+    leftFilter2Cascade.setType (tptType (mode2));
 
     if (arpWasEnabled && ! renderParams.arpEnabled)
     {
@@ -5721,6 +6132,7 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     for (int sample = 0; sample < buffer.getNumSamples(); ++sample)
     {
+        noteStartedAtThisSample = false;
         while (hasMidi && nextMidiSample <= sample)
         {
             handleMidiMessage (nextMidiMessage);
@@ -5742,6 +6154,11 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             --arpSamplesUntilNextStep;
         }
 
+        if constexpr (! isDrumFlavor())
+        {
+            pitchNow = expressionPitch.getNextValue();
+            depthNow = expressionVibrato.getNextValue();
+        }
         SampleModulationSums sampleModSums;
         float sum = 0.0f;
         const auto voiceLimit = activeVoiceLimit();
@@ -5777,13 +6194,13 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         cutoff += currentFilterEnvPeak * dynamicFilterEnvAmount * 10000.0f;
         cutoff += sampleModSums.cutoff1 / static_cast<float> (activeVoicesThisSample);
         cutoff *= keyFollowRatio;
-        cutoff = juce::jlimit (20.0f, 20000.0f, cutoff);
+        cutoff = juce::jlimit (20.0f, maxCutoff, cutoff);
 
         auto cutoff2 = renderParams.cutoff2;
         cutoff2 += currentFilterEnvPeak * dynamicFilterEnvAmount * 6500.0f;
         cutoff2 += sampleModSums.cutoff2 / static_cast<float> (activeVoicesThisSample);
         cutoff2 *= keyFollowRatio;
-        cutoff2 = juce::jlimit (20.0f, 20000.0f, cutoff2);
+        cutoff2 = juce::jlimit (20.0f, maxCutoff, cutoff2);
 
         if (! bypassFilter && renderParams.filter1Enabled)
         {
@@ -5806,23 +6223,25 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             }
         }
 
-        auto processSlope = [] (auto& firstStage, auto& secondStage, float input, int slopeIndex) -> float
+        auto processSlope = [] (auto& firstStage, auto& secondStage, float input, int slopeIndex, int mode, float q) -> float
         {
-            const auto firstStageOutput = firstStage.processSample (0, input);
-            if (slopeIndex <= 0)
-                return firstStageOutput;
-
-            const auto secondStageOutput = secondStage.processSample (0, firstStageOutput);
-            return juce::jmap (filterCascadeBlendForSlope (slopeIndex), firstStageOutput, secondStageOutput);
+            const float first = firstStage.processSample (0, input);
+            const float stage1 = mode == 3 ? input - first / q : first;
+            if (slopeIndex <= 0) return stage1;
+            const float second = secondStage.processSample (0, stage1);
+            const float stage2 = mode == 3 ? stage1 - second / q : second;
+            return juce::jmap (filterCascadeBlendForSlope (slopeIndex), stage1, stage2);
         };
 
-        const auto filteredL = (bypassFilter || ! renderParams.filter1Enabled) ? sum : processSlope (leftFilter, leftFilterCascade, sum, renderParams.filterSlope);
+        const auto filteredL = (bypassFilter || ! renderParams.filter1Enabled) ? sum
+            : processSlope (leftFilter, leftFilterCascade, sum, renderParams.filterSlope, mode1, dynamicResonance);
         const auto filteredR = filteredL;
         auto mixedL = filteredL;
         auto mixedR = filteredR;
         if constexpr (! isDrumFlavor())
         {
-            const auto filtered2L = renderParams.filter2Enabled ? processSlope (leftFilter2, leftFilter2Cascade, sum, renderParams.filter2Slope) : sum;
+            const auto filtered2L = renderParams.filter2Enabled
+                ? processSlope (leftFilter2, leftFilter2Cascade, sum, renderParams.filter2Slope, mode2, dynamicResonance2) : sum;
             const auto filtered2R = filtered2L;
 
             if (renderParams.filter1Enabled && renderParams.filter2Enabled)
@@ -6255,9 +6674,10 @@ void AdvancedVSTiAudioProcessor::applyEnvelopeSettings()
 {
     for (auto& voice : voices)
     {
-        voice.ampEnv.setParameters (renderParams.ampEnv);
-        voice.filterEnv.setParameters (renderParams.filterEnv);
+        voice.ampEnv.setParameters (renderParams.ampEnv, renderParams.logEnv, renderParams.contour);
+        voice.filterEnv.setParameters (renderParams.filterEnv, renderParams.logEnv, renderParams.contour);
     }
+    setExpressionTargets();
 }
 
 juce::AudioProcessorEditor* AdvancedVSTiAudioProcessor::createEditor()
@@ -6271,6 +6691,8 @@ void AdvancedVSTiAudioProcessor::getStateInformation (juce::MemoryBlock& destDat
         handleUpdateNowIfNeeded();
     auto state = apvts.copyState();
     state.setProperty ("STATE_VERSION", pluginStateVersion, nullptr);
+    if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+        state.setProperty ("KIT_REVISION", 3, nullptr);
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
     copyXmlToBinary (*xml, destData);
 }
@@ -6293,17 +6715,53 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
         pendingPresetIndex.store (-1);
         // Older sessions used fixed pad coloration and no output boost.
         // A new parameter missing in old XML must not inherit the last preset.
-        for (const auto* id : { "AUTOMATIONBYPASS", "FILTERBYPASS", "PADGAIN", "PADMOTION", "PADBODY", "PADAIR" })
+        for (const auto* id : { "AUTOMATIONBYPASS", "FILTERBYPASS", "PADGAIN", "PADMOTION", "PADBODY", "PADAIR",
+                                "LOGENV", "OSCTONE", "GLIDEMODE", "MONOENABLE", "PORTAMENTO", "BENDRANGE", "PITCHOFFSET",
+                                "VIBRATE", "VIBDEPTH", "VIBDELAY", "VIBFADE", "WHEELDEPTH", "STACKVOICES", "STACKPHASE" })
             if (auto* param = apvts.getParameter (id))
                 if (! restoredState.getChildWithProperty ("id", id).isValid())
                 {
                     juce::ValueTree node ("PARAM");
                     node.setProperty ("id", id, nullptr);
-                    node.setProperty ("value", param->convertFrom0to1 (param->getDefaultValue()), nullptr);
+                    auto initial = param->convertFrom0to1 (param->getDefaultValue());
+                    if (juce::String (id) == "LOGENV" || juce::String (id) == "OSCTONE") initial = 0.0f;
+                    if (buildFlavor() == InstrumentFlavor::advanced && juce::String (id) == "GLIDEMODE")
+                        initial = 3.0f; // Preserve the original asymptotic mono glide.
+                    node.setProperty ("value", initial, nullptr);
                     restoredState.addChild (node, -1, nullptr);
                 }
+        if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+        {
+            const auto restoreZero = [&restoredState] (const juce::String& id)
+            {
+                if (restoredState.getChildWithProperty ("id", id).isValid()) return;
+                juce::ValueTree node ("PARAM");
+                node.setProperty ("id", id, nullptr);
+                node.setProperty ("value", 0.0f, nullptr);
+                restoredState.addChild (node, -1, nullptr);
+            };
+            restoreZero ("VECKIT");
+            restoreZero ("VECCONSOLE");
+            // APVTS stores an integer choice. Preserve both the original local
+            // switch and the positions of the four early machine models.
+            const auto revision = static_cast<int> (restoredState.getProperty ("KIT_REVISION", 1));
+            if (revision < 3)
+            {
+                auto oldKit = restoredState.getChildWithProperty ("id", "VECKIT");
+                auto value = (float) oldKit.getProperty ("value", 0);
+                if (value > .5f)
+                    oldKit.setProperty ("value", revision < 2 ? (float) localKit : value * 2.f, nullptr);
+            }
+            for (int pad = 0; pad < vecPadCount; ++pad)
+            {
+                restoreZero (linnVariantId (pad));
+                restoreZero (padTuningId (pad));
+                restoreZero (padAttackId (pad));
+            }
+        }
         apvts.replaceState (restoredState);
-        currentProgramIndex.store (paramIndex (apvts, "PRESET"));
+        if constexpr (buildFlavor() != InstrumentFlavor::vec1DrumPad)
+            currentProgramIndex.store (paramIndex (apvts, "PRESET"));
         suppressPresetCallback.store (false);
         parameterEpoch.fetch_add (1);
         paramsDirty.store (true);
@@ -6953,7 +7411,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
 
     const auto oscChoices = buildFlavor() == InstrumentFlavor::advanced ? advancedOscillatorChoices() : classicOscillatorChoices();
 
-    params.push_back (std::make_unique<juce::AudioParameterChoice> ("PRESET", "Preset", presetChoicesForFlavor(), presetDefault));
+    // Never normalise a zero-width range. A single fixed choice and a
+    // [1, 1] integer both reported NaN to VST3 hosts on every state capture.
+    if constexpr (buildFlavor() != InstrumentFlavor::vec1DrumPad)
+        params.push_back (std::make_unique<juce::AudioParameterChoice> ("PRESET", "Preset", presetChoicesForFlavor(), presetDefault));
     params.push_back (std::make_unique<juce::AudioParameterChoice> ("OSCTYPE", "Osc Type", oscChoices, oscDefault));
     params.push_back (std::make_unique<juce::AudioParameterChoice> ("OSC2TYPE", "Osc 2 Type", oscChoices, osc2TypeDefault));
     if constexpr (buildFlavor() == InstrumentFlavor::advanced)
@@ -6968,7 +7429,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
         params.push_back (std::make_unique<juce::AudioParameterInt> ("POLYPHONY", "Polyphony", 1, voiceLimitForFlavor(), polyphonyDefault));
     if constexpr (buildFlavor() == InstrumentFlavor::advanced)
         params.push_back (std::make_unique<juce::AudioParameterBool> ("MONOENABLE", "Mono Enabled", false));
-    params.push_back (std::make_unique<juce::AudioParameterInt> ("UNISON", "Unison", 1, maxUnisonForFlavor(), unisonDefault));
+    if constexpr (maxUnisonForFlavor() > 1)
+        params.push_back (std::make_unique<juce::AudioParameterInt> ("UNISON", "Unison", 1, maxUnisonForFlavor(), unisonDefault));
     if constexpr (isSynthDrumFlavor())
     {
         params.push_back (std::make_unique<juce::AudioParameterFloat> ("DETUNE", "Detune", -6.0f, 6.0f, detuneDefault));
@@ -7235,6 +7697,53 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
     }
     // Mutagen resolves this per-instance read switch once when binding automation.
     params.push_back (std::make_unique<juce::AudioParameterBool> ("AUTOMATIONBYPASS", "Automation Bypass", false));
+    // Keep all original parameter IDs, ordering and normalisation intact.
+    if constexpr (! isSynthDrumFlavor())
+        params.push_back (std::make_unique<juce::AudioParameterBool> ("LOGENV", "Log Envelope", true));
+    if constexpr (! isDrumFlavor())
+    {
+        if constexpr (buildFlavor() != InstrumentFlavor::advanced)
+        {
+            if constexpr (voiceLimitForFlavor() > 1)
+                params.push_back (std::make_unique<juce::AudioParameterBool> ("MONOENABLE", "Mono Enabled", false));
+            params.push_back (std::make_unique<juce::AudioParameterFloat> ("PORTAMENTO", "Portamento", 0.0f, 1.5f, 0.0f));
+        }
+        juce::StringArray glide { "Off", "Legato", "Always" };
+        if constexpr (buildFlavor() == InstrumentFlavor::advanced) glide.add ("Vintage");
+        params.push_back (std::make_unique<juce::AudioParameterChoice> ("GLIDEMODE", "Glide Mode", glide, 2));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("PITCHOFFSET", "Pitch Offset", -12.0f, 12.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterInt> ("BENDRANGE", "Pitch Bend Range", 0, 24, 2));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VIBRATE", "Vibrato Rate", 0.1f, 12.0f, 5.25f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VIBDEPTH", "Vibrato Depth", 0.0f, 120.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VIBDELAY", "Vibrato Delay", 0.0f, 2.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VIBFADE", "Vibrato Fade", 0.0f, 2.0f, 0.12f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("WHEELDEPTH", "Wheel Vibrato", 0.0f, 120.0f, 35.0f));
+        if constexpr (supportsStack())
+        {
+            params.push_back (std::make_unique<juce::AudioParameterChoice> ("STACKVOICES", "Voice Stack",
+                juce::StringArray { "Patch", "1", "2", "3", "4", "5", "6", "7", "8" }, 0));
+            params.push_back (std::make_unique<juce::AudioParameterFloat> ("STACKPHASE", "Stack Phase", 0.0f, 1.0f, 0.34f));
+            if constexpr (hasOscTone())
+                params.push_back (std::make_unique<juce::AudioParameterFloat> ("OSCTONE", "Osc Brightness", 0.0f, 1.0f,
+                    buildFlavor() == InstrumentFlavor::bassSynth ? 0.13f : 0.31f));
+        }
+    }
+    if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+    {
+        params.push_back (std::make_unique<juce::AudioParameterChoice> ("VECKIT", "Drum Kit",
+            drumKitNames(), 0));
+        for (int i = 0; i < vecPadCount; ++i)
+        {
+            const auto title = juce::String (vecPadTitles[(size_t) i]);
+            params.push_back (std::make_unique<juce::AudioParameterFloat> (padTuningId (i), title + " Tune",
+                juce::NormalisableRange<float> (-12.0f, 12.0f, 0.01f), 0.0f));
+            params.push_back (std::make_unique<juce::AudioParameterFloat> (padAttackId (i), title + " Attack",
+                juce::NormalisableRange<float> (0.0f, .080f, .00001f, .4f), 0.0f));
+            params.push_back (std::make_unique<juce::AudioParameterInt> (linnVariantId (i),
+                "Linn " + juce::String (vecPadMidiStart + i) + " Variant", 0, 31, 0));
+        }
+        params.push_back (std::make_unique<juce::AudioParameterBool> ("VECCONSOLE", "Linn Mix", false));
+    }
     return { params.begin(), params.end() };
 }
 
@@ -8486,25 +8995,27 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
                 break;
             case 2:
                 applyAdvancedSettings ({
-                    { "DETUNE", 0.06f }, { "OSC2SEMITONE", 12.0f }, { "OSC2MIX", 0.52f },
-                    { "SUBOSCLEVEL", 0.08f }, { "NOISELEVEL", 0.06f }, { "RINGMOD", 0.18f },
-                    { "FMAMOUNT", 160.0f }, { "SYNC", 0.36f }, { "FILTERTYPE", 1.0f },
-                    { "CUTOFF", 3200.0f }, { "CUTOFF2", 7600.0f }, { "RESONANCE", 0.42f },
-                    { "FILTERENVAMOUNT", 0.52f }, { "FILTERBALANCE", 0.34f }, { "FXTYPE", 2.0f },
+                    { "DETUNE", 0.064f }, { "OSC2SEMITONE", 12.0f }, { "OSC2MIX", 0.35f },
+                    { "SUBOSCLEVEL", 0.08f }, { "NOISELEVEL", 0.018f }, { "RINGMOD", 0.04f },
+                    { "FMAMOUNT", 160.0f }, { "SYNC", 0.36f }, { "FILTERTYPE", 0.0f },
+                    { "CUTOFF", 2400.0f }, { "CUTOFF2", 3700.0f }, { "RESONANCE", 0.42f },
+                    { "FILTERENVAMOUNT", 0.52f }, { "FILTERBALANCE", 0.24f }, { "FXTYPE", 2.0f },
                     { "FXMIX", 0.28f }, { "FXINTENSITY", 0.42f }, { "DELAYSEND", 0.18f },
                     { "DELAYTIME", 0.44f }, { "DELAYFEEDBACK", 0.3f },
+                    { "FILTER2TYPE", 1.0f }, { "AMPATTACK", 0.115f }, { "AMPDECAY", 0.65f }, { "AMPSUSTAIN", 0.82f }, { "AMPRELEASE", 1.18f }, { "MASTERLEVEL", 1.04f },
                 });
                 break;
             case 3:
                 applyAdvancedSettings ({
                     { "OSCTYPE", 0.0f }, { "OSC2TYPE", 4.0f }, { "UNISON", 1.0f }, { "DETUNE", 0.02f },
                     { "OSC2SEMITONE", 7.0f }, { "OSC2DETUNE", -0.06f }, { "OSC2MIX", 0.28f },
-                    { "SUBOSCLEVEL", 0.22f }, { "NOISELEVEL", 0.08f }, { "RINGMOD", 0.0f },
+                    { "SUBOSCLEVEL", 0.22f }, { "NOISELEVEL", 0.024f }, { "RINGMOD", 0.0f },
                     { "FMAMOUNT", 44.0f }, { "SYNC", 0.1f }, { "FILTER2TYPE", 1.0f }, { "CUTOFF", 980.0f },
                     { "CUTOFF2", 2400.0f }, { "RESONANCE", 0.24f }, { "FILTERENVAMOUNT", 0.24f },
                     { "FILTERBALANCE", 0.12f }, { "FXTYPE", 1.0f }, { "FXMIX", 0.14f },
                     { "FXINTENSITY", 0.36f }, { "DELAYSEND", 0.06f }, { "DELAYTIME", 0.26f },
                     { "DELAYFEEDBACK", 0.18f }, { "REVERBMIX", 0.04f },
+                    { "MASTERLEVEL", 0.79f },
                 });
                 break;
             case 4:
@@ -8516,21 +9027,22 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
                     { "FILTERBALANCE", 0.16f }, { "AMPATTACK", 0.001f }, { "AMPDECAY", 0.18f },
                     { "AMPSUSTAIN", 0.46f }, { "AMPRELEASE", 0.1f }, { "FILTDECAY", 0.2f },
                     { "FILTSUSTAIN", 0.08f }, { "FILTRELEASE", 0.16f }, { "FXTYPE", 1.0f }, { "FXMIX", 0.1f },
-                    { "FXINTENSITY", 0.34f }, { "DELAYSEND", 0.02f }, { "REVERBMIX", 0.0f }, { "MASTERLEVEL", 0.95f },
+                    { "FXINTENSITY", 0.34f }, { "DELAYSEND", 0.02f }, { "REVERBMIX", 0.0f }, { "MASTERLEVEL", 0.84f },
                 });
                 break;
             case 5:
                 applyAdvancedSettings ({
                     { "MONOENABLE", 1.0f }, { "ARPENABLE", 1.0f }, { "ARPMODE", 2.0f }, { "ARPPATTERN", 2.0f }, { "ARPOCTAVES", 1.0f }, { "ARPRATE", 8.0f }, { "ARPSWING", 0.14f }, { "ARPGATE", 0.72f },
                     { "OSCTYPE", 1.0f }, { "OSC2TYPE", 2.0f }, { "DETUNE", 0.03f }, { "OSC2SEMITONE", 12.0f },
-                    { "OSC2MIX", 0.36f }, { "SUBOSCLEVEL", 0.08f }, { "NOISELEVEL", 0.05f }, { "RINGMOD", 0.14f },
-                    { "FMAMOUNT", 90.0f }, { "SYNC", 0.22f }, { "FILTERTYPE", 1.0f }, { "CUTOFF", 1500.0f },
+                    { "OSC2MIX", 0.36f }, { "SUBOSCLEVEL", 0.08f }, { "NOISELEVEL", 0.018f }, { "RINGMOD", 0.14f },
+                    { "FMAMOUNT", 90.0f }, { "SYNC", 0.22f }, { "FILTERTYPE", 0.0f }, { "CUTOFF", 880.0f },
                     { "CUTOFF2", 5200.0f }, { "RESONANCE", 0.72f }, { "FILTERENVAMOUNT", 0.68f },
-                    { "FILTERBALANCE", 0.38f }, { "AMPDECAY", 0.22f }, { "AMPSUSTAIN", 0.22f },
+                    { "FILTERBALANCE", 0.21f }, { "AMPDECAY", 0.24f }, { "AMPSUSTAIN", 0.38f },
                     { "AMPRELEASE", 0.08f }, { "FILTDECAY", 0.14f }, { "FILTSUSTAIN", 0.04f },
                     { "LFO2RATE", 5.2f }, { "LFO2FILTER", 0.16f }, { "FXTYPE", 2.0f }, { "FXMIX", 0.24f },
                     { "FXINTENSITY", 0.36f }, { "DELAYSEND", 0.1f }, { "DELAYTIME", 0.29f },
                     { "DELAYFEEDBACK", 0.18f }, { "REVERBMIX", 0.04f },
+                    { "FILTER2TYPE", 1.0f },
                 });
                 break;
             case 6:
@@ -8548,42 +9060,44 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
                 applyAdvancedSettings ({
                     { "MONOENABLE", 1.0f }, { "ARPENABLE", 1.0f }, { "ARPMODE", 3.0f }, { "ARPPATTERN", 6.0f }, { "ARPOCTAVES", 2.0f }, { "ARPRATE", 10.0f }, { "ARPSWING", 0.18f }, { "ARPGATE", 0.68f },
                     { "OSCTYPE", 1.0f }, { "OSC2TYPE", 2.0f }, { "DETUNE", 0.04f }, { "OSC2SEMITONE", 12.0f },
-                    { "OSC2MIX", 0.46f }, { "NOISELEVEL", 0.12f }, { "RINGMOD", 0.22f }, { "FMAMOUNT", 180.0f },
-                    { "SYNC", 0.4f }, { "FILTERTYPE", 1.0f }, { "CUTOFF", 2800.0f }, { "CUTOFF2", 7800.0f },
-                    { "RESONANCE", 0.66f }, { "FILTERENVAMOUNT", 0.54f }, { "FILTERBALANCE", 0.48f },
-                    { "AMPDECAY", 0.18f }, { "AMPSUSTAIN", 0.16f }, { "AMPRELEASE", 0.06f }, { "FILTDECAY", 0.12f },
+                    { "OSC2MIX", 0.34f }, { "NOISELEVEL", 0.04f }, { "RINGMOD", 0.1f }, { "FMAMOUNT", 180.0f },
+                    { "SYNC", 0.4f }, { "FILTERTYPE", 0.0f }, { "CUTOFF", 1280.0f }, { "CUTOFF2", 7800.0f },
+                    { "RESONANCE", 0.66f }, { "FILTERENVAMOUNT", 0.54f }, { "FILTERBALANCE", 0.22f },
+                    { "AMPDECAY", 0.24f }, { "AMPSUSTAIN", 0.3f }, { "AMPRELEASE", 0.06f }, { "FILTDECAY", 0.12f },
                     { "FILTSUSTAIN", 0.06f }, { "LFO2RATE", 7.0f }, { "LFO2FILTER", 0.22f }, { "FXTYPE", 4.0f },
                     { "FXMIX", 0.28f }, { "FXINTENSITY", 0.52f }, { "DELAYSEND", 0.18f }, { "DELAYTIME", 0.41f },
                     { "DELAYFEEDBACK", 0.28f }, { "REVERBMIX", 0.06f },
+                    { "FILTER2TYPE", 1.0f },
                 });
                 break;
             case 8:
                 applyAdvancedSettings ({
                     { "MONOENABLE", 1.0f }, { "OSCTYPE", 0.0f }, { "OSC2TYPE", 0.0f }, { "UNISON", 1.0f },
                     { "DETUNE", 0.0f }, { "OSC2SEMITONE", 12.0f }, { "OSC2MIX", 0.18f }, { "SUBOSCLEVEL", 0.0f },
-                    { "NOISELEVEL", 0.05f }, { "RINGMOD", 0.0f }, { "FMAMOUNT", 420.0f }, { "SYNC", 0.0f },
+                    { "NOISELEVEL", 0.015f }, { "RINGMOD", 0.0f }, { "FMAMOUNT", 420.0f }, { "SYNC", 0.0f },
                     { "CUTOFF", 6400.0f }, { "CUTOFF2", 12000.0f }, { "RESONANCE", 0.24f }, { "FILTERENVAMOUNT", 0.82f },
-                    { "FILTERBALANCE", 0.1f }, { "AMPDECAY", 0.06f }, { "AMPSUSTAIN", 0.0f }, { "AMPRELEASE", 0.04f },
+                    { "FILTERBALANCE", 0.1f }, { "AMPDECAY", 0.105f }, { "AMPSUSTAIN", 0.0f }, { "AMPRELEASE", 0.07f },
                     { "FILTDECAY", 0.08f }, { "FILTSUSTAIN", 0.0f }, { "FILTRELEASE", 0.05f }, { "FXTYPE", 0.0f },
                     { "FXMIX", 0.0f }, { "FXINTENSITY", 0.0f }, { "DELAYSEND", 0.0f }, { "REVERBMIX", 0.05f },
+                    { "MASTERLEVEL", 0.9f },
                 });
                 break;
             case 9:
                 applyAdvancedSettings ({
                     { "MONOENABLE", 1.0f }, { "OSCTYPE", 0.0f }, { "OSC2TYPE", 0.0f }, { "UNISON", 1.0f },
-                    { "OSC2SEMITONE", 19.0f }, { "OSC2MIX", 0.12f }, { "SUBOSCLEVEL", 0.0f }, { "NOISELEVEL", 0.0f },
-                    { "RINGMOD", 0.0f }, { "FMAMOUNT", 760.0f }, { "SYNC", 0.0f }, { "FILTERTYPE", 1.0f },
-                    { "FILTER2ENABLE", 0.0f }, { "CUTOFF", 3200.0f }, { "CUTOFF2", 4200.0f }, { "RESONANCE", 0.68f },
-                    { "FILTERENVAMOUNT", 0.48f }, { "FILTERBALANCE", 0.0f }, { "AMPDECAY", 0.035f },
-                    { "AMPSUSTAIN", 0.0f }, { "AMPRELEASE", 0.05f }, { "FILTDECAY", 0.05f }, { "FILTSUSTAIN", 0.0f },
+                    { "OSC2SEMITONE", 19.0f }, { "OSC2MIX", 0.19f }, { "SUBOSCLEVEL", 0.0f }, { "NOISELEVEL", 0.0f },
+                    { "RINGMOD", 0.0f }, { "FMAMOUNT", 760.0f }, { "SYNC", 0.0f }, { "FILTERTYPE", 0.0f },
+                    { "FILTER2ENABLE", 0.0f }, { "CUTOFF", 3600.0f }, { "CUTOFF2", 4200.0f }, { "RESONANCE", 0.68f },
+                    { "FILTERENVAMOUNT", 0.48f }, { "FILTERBALANCE", 0.0f }, { "AMPDECAY", 0.121f },
+                    { "AMPSUSTAIN", 0.0f }, { "AMPRELEASE", 0.08f }, { "FILTDECAY", 0.081f }, { "FILTSUSTAIN", 0.0f },
                     { "FILTRELEASE", 0.05f }, { "FXTYPE", 0.0f }, { "FXMIX", 0.0f }, { "FXINTENSITY", 0.0f },
-                    { "DELAYSEND", 0.0f }, { "REVERBMIX", 0.0f }, { "MASTERLEVEL", 1.1f },
+                    { "DELAYSEND", 0.0f }, { "REVERBMIX", 0.0f }, { "MASTERLEVEL", 0.9f },
                 });
                 break;
             case 10:
                 applyAdvancedSettings ({
                     { "OSCTYPE", 1.0f }, { "OSC2TYPE", 1.0f }, { "UNISON", 6.0f }, { "DETUNE", 0.08f },
-                    { "OSC2DETUNE", 0.12f }, { "OSC2MIX", 0.48f }, { "SUBOSCLEVEL", 0.12f }, { "NOISELEVEL", 0.02f },
+                    { "OSC2DETUNE", 0.032f }, { "OSC2MIX", 0.48f }, { "SUBOSCLEVEL", 0.12f }, { "NOISELEVEL", 0.02f },
                     { "RINGMOD", 0.0f }, { "FILTER2ENABLE", 0.0f }, { "CUTOFF", 1800.0f }, { "RESONANCE", 0.22f },
                     { "FILTERENVAMOUNT", 0.14f }, { "FILTERBALANCE", 0.12f }, { "AMPATTACK", 0.8f },
                     { "AMPDECAY", 1.2f }, { "AMPSUSTAIN", 0.88f }, { "AMPRELEASE", 2.8f }, { "FILTATTACK", 0.3f },
@@ -8599,11 +9113,12 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
                     { "OSC2SEMITONE", -12.0f }, { "OSC2MIX", 0.22f }, { "SUBOSCLEVEL", 0.0f }, { "NOISELEVEL", 0.28f },
                     { "RINGMOD", 0.06f }, { "FMAMOUNT", 40.0f }, { "SYNC", 0.0f }, { "FILTERTYPE", 3.0f },
                     { "CUTOFF", 3200.0f }, { "CUTOFF2", 6800.0f }, { "RESONANCE", 0.74f }, { "FILTERENVAMOUNT", 0.22f },
-                    { "FILTERBALANCE", 0.52f }, { "AMPATTACK", 0.42f }, { "AMPDECAY", 0.7f }, { "AMPSUSTAIN", 0.38f },
+                    { "FILTERBALANCE", 0.35f }, { "AMPATTACK", 0.24f }, { "AMPDECAY", 0.7f }, { "AMPSUSTAIN", 0.38f },
                     { "AMPRELEASE", 1.1f }, { "FILTATTACK", 0.58f }, { "FILTDECAY", 1.6f }, { "FILTSUSTAIN", 0.22f },
                     { "FILTRELEASE", 1.0f }, { "LFO2RATE", 0.34f }, { "LFO2SHAPE", 2.0f }, { "LFO2FILTER", 0.28f },
                     { "FXTYPE", 2.0f }, { "FXMIX", 0.32f }, { "FXINTENSITY", 0.62f }, { "DELAYSEND", 0.1f },
                     { "DELAYTIME", 0.47f }, { "DELAYFEEDBACK", 0.36f }, { "REVERBMIX", 0.22f },
+                    { "MASTERLEVEL", 1.17f },
                 });
                 break;
             case 12:
@@ -8611,11 +9126,12 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
                     { "MONOENABLE", 1.0f }, { "ARPENABLE", 1.0f }, { "ARPMODE", 2.0f }, { "ARPPATTERN", 3.0f }, { "ARPOCTAVES", 1.0f }, { "ARPRATE", 12.0f }, { "ARPSWING", 0.1f }, { "ARPGATE", 0.64f },
                     { "OSCTYPE", 1.0f }, { "OSC2TYPE", 2.0f }, { "UNISON", 1.0f }, { "DETUNE", 0.015f },
                     { "OSC2SEMITONE", 12.0f }, { "OSC2MIX", 0.3f }, { "SUBOSCLEVEL", 0.0f }, { "NOISELEVEL", 0.02f },
-                    { "RINGMOD", 0.04f }, { "FMAMOUNT", 220.0f }, { "SYNC", 0.55f }, { "FILTERTYPE", 1.0f },
-                    { "CUTOFF", 2400.0f }, { "CUTOFF2", 7600.0f }, { "RESONANCE", 0.56f }, { "FILTERENVAMOUNT", 0.64f },
-                    { "FILTERBALANCE", 0.46f }, { "AMPDECAY", 0.14f }, { "AMPSUSTAIN", 0.12f }, { "AMPRELEASE", 0.08f },
+                    { "RINGMOD", 0.04f }, { "FMAMOUNT", 220.0f }, { "SYNC", 0.55f }, { "FILTERTYPE", 0.0f },
+                    { "CUTOFF", 1840.0f }, { "CUTOFF2", 7600.0f }, { "RESONANCE", 0.56f }, { "FILTERENVAMOUNT", 0.64f },
+                    { "FILTERBALANCE", 0.18f }, { "AMPDECAY", 0.17f }, { "AMPSUSTAIN", 0.29f }, { "AMPRELEASE", 0.08f },
                     { "FILTDECAY", 0.12f }, { "FILTSUSTAIN", 0.06f }, { "FXTYPE", 4.0f }, { "FXMIX", 0.18f },
                     { "FXINTENSITY", 0.44f }, { "DELAYSEND", 0.08f }, { "REVERBMIX", 0.04f },
+                    { "FILTER2TYPE", 1.0f },
                 });
                 break;
             case 13:
@@ -8626,7 +9142,7 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
                     { "FILTER2ENABLE", 0.0f }, { "CUTOFF", 180.0f }, { "RESONANCE", 0.22f }, { "FILTERENVAMOUNT", 0.42f },
                     { "AMPATTACK", 0.001f }, { "AMPDECAY", 0.22f }, { "AMPSUSTAIN", 0.54f }, { "AMPRELEASE", 0.12f },
                     { "FILTDECAY", 0.2f }, { "FILTSUSTAIN", 0.08f }, { "FXTYPE", 1.0f }, { "FXMIX", 0.06f },
-                    { "FXINTENSITY", 0.28f }, { "DELAYSEND", 0.0f }, { "REVERBMIX", 0.0f }, { "MASTERLEVEL", 1.1f },
+                    { "FXINTENSITY", 0.28f }, { "DELAYSEND", 0.0f }, { "REVERBMIX", 0.0f }, { "MASTERLEVEL", 0.8f },
                 });
                 break;
             case 14:
@@ -8646,11 +9162,12 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
                     { "MONOENABLE", 1.0f }, { "OSCTYPE", 2.0f }, { "OSC2TYPE", 1.0f }, { "UNISON", 2.0f },
                     { "DETUNE", 0.028f }, { "OSC2SEMITONE", 7.0f }, { "OSC2MIX", 0.34f }, { "SUBOSCLEVEL", 0.08f },
                     { "NOISELEVEL", 0.02f }, { "RINGMOD", 0.0f }, { "FMAMOUNT", 110.0f }, { "SYNC", 0.18f },
-                    { "FILTERTYPE", 1.0f }, { "CUTOFF", 1100.0f }, { "CUTOFF2", 4200.0f }, { "RESONANCE", 0.52f },
-                    { "FILTERENVAMOUNT", 0.58f }, { "FILTERBALANCE", 0.34f }, { "AMPATTACK", 0.01f },
-                    { "AMPDECAY", 0.18f }, { "AMPSUSTAIN", 0.36f }, { "AMPRELEASE", 0.14f }, { "FILTDECAY", 0.16f },
+                    { "FILTERTYPE", 0.0f }, { "CUTOFF", 790.0f }, { "CUTOFF2", 4200.0f }, { "RESONANCE", 0.52f },
+                    { "FILTERENVAMOUNT", 0.58f }, { "FILTERBALANCE", 0.26f }, { "AMPATTACK", 0.004f },
+                    { "AMPDECAY", 0.18f }, { "AMPSUSTAIN", 0.43f }, { "AMPRELEASE", 0.14f }, { "FILTDECAY", 0.16f },
                     { "FILTSUSTAIN", 0.08f }, { "FXTYPE", 2.0f }, { "FXMIX", 0.16f }, { "FXINTENSITY", 0.44f },
                     { "DELAYSEND", 0.06f }, { "REVERBMIX", 0.04f },
+                    { "FILTER2TYPE", 1.0f },
                 });
                 break;
             case 16:
@@ -8688,6 +9205,7 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
                     { "FILTDECAY", 0.46f }, { "FILTSUSTAIN", 0.18f }, { "FILTRELEASE", 0.38f }, { "LFO2RATE", 0.3f },
                     { "LFO2FILTER", 0.1f }, { "FXTYPE", 2.0f }, { "FXMIX", 0.18f }, { "FXINTENSITY", 0.38f },
                     { "DELAYSEND", 0.08f }, { "REVERBMIX", 0.14f },
+                    { "MASTERLEVEL", 0.85f },
                 });
                 break;
             case 19:
@@ -8826,11 +9344,16 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
 
         for (int padIndex = 0; padIndex < vecPadCount; ++padIndex)
         {
+            setParameterActual (padTuningId (padIndex).toRawUTF8(), 0.0f);
+            setParameterActual (padAttackId (padIndex).toRawUTF8(), 0.0f);
+            setParameterActual (linnVariantId (padIndex).toRawUTF8(), 0.0f);
             setParameterActual (externalPadLevelParameterIdForIndex (padIndex).toRawUTF8(), 1.0f);
             setParameterActual (externalPadSustainParameterIdForIndex (padIndex).toRawUTF8(), 120.0f);
             setParameterActual (externalPadReleaseParameterIdForIndex (padIndex).toRawUTF8(), 0.2f);
             setParameterActual (externalPadSampleParameterIdForIndex (padIndex).toRawUTF8(), 0.0f);
         }
+        setParameterActual ("VECKIT", 0.0f);
+        setParameterActual ("VECCONSOLE", 0.0f);
     }
     else
     {

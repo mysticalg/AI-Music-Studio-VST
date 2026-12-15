@@ -1,7 +1,10 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "MusicalEnvelope.h"
 #include <memory>
+#include <map>
+#include <mutex>
 
 #ifndef AIMS_INSTRUMENT_FLAVOR
 #define AIMS_INSTRUMENT_FLAVOR 0
@@ -65,6 +68,14 @@ public:
     void previewDrumPad (int midiNote, float velocity = 0.9f);
     [[nodiscard]] bool isVec1DrumPadFlavor() const noexcept;
     [[nodiscard]] int externalPadCount() const noexcept;
+    [[nodiscard]] bool hasLinnKit() const noexcept;
+    [[nodiscard]] bool hasLocalMix() const noexcept;
+    [[nodiscard]] int currentKit() const noexcept;
+    void selectKit (int);
+    [[nodiscard]] bool hasMainKit() const noexcept;
+    [[nodiscard]] static juce::StringArray drumKitNames();
+    [[nodiscard]] static juce::String padTuningId (int pad) { return "VECPADTUNE_" + juce::String (pad + 1); }
+    [[nodiscard]] static juce::String padAttackId (int pad) { return "VECPADATTACK_" + juce::String (pad + 1); }
     [[nodiscard]] ExternalPadState getExternalPadState (int padIndex) const;
     void stepExternalPadSample (int padIndex, int delta);
     [[nodiscard]] juce::String externalPadLevelParameterId (int padIndex) const;
@@ -199,6 +210,9 @@ private:
         float lastPitch = -1.0f, pitchHz = 0.0f;
         float currentMidiNote = -1.0f;
         float targetMidiNote = -1.0f;
+        float glideStep = 0.0f, vibratoPhase = 0.0f;
+        int glideRemaining = 0, vibratoAge = 0;
+        bool keyDown = false;
         float velocity = 0.0f;
         float phase = 0.0f;
         float osc2Phase = 0.0f;
@@ -214,6 +228,9 @@ private:
         int externalPadIndex = -1;
         int externalSampleRootMidi = 60;
         double externalSamplePosition = 0.0;
+        double padStep = 1.0;
+        int padFilter = -1;
+        float padAttackRate = 0.0f, padAttackPhase = 1.0f;
         float externalSampleGain = 1.0f;
         float externalSampleTuneSemitones = 0.0f;
         int externalSampleLoopStart = 0;
@@ -222,11 +239,10 @@ private:
         std::shared_ptr<const ExternalSampleData> externalSample;
         std::array<float, maxUnisonOscillators> unisonPhases {};
         std::array<float, maxUnisonOscillators + 2> sawBeatPhase {};
-        std::array<float, maxUnisonOscillators> unisonSyncPhases {};
         std::array<float, maxUnisonOscillators> unisonSamplePositions {};
 
-        juce::ADSR ampEnv;
-        juce::ADSR filterEnv;
+        MusicalEnvelope ampEnv;
+        MusicalEnvelope filterEnv;
     };
 
     struct ModMatrixTarget
@@ -305,6 +321,14 @@ private:
         float padGain = 1.0f, padMotion = 0.08f, padBody = 0.10f, padAir = 0.03f;
         float detune = 0.0f;
         float portamentoTime = 0.0f;
+        bool fmEnabled = true, syncEnabled = true;
+        float osc2Ratio = 1.0f, osc3Ratio = 0.5f;
+        int glideMode = 0, glideSamples = 0;
+        float vintageGlideCoefficient = 0.0f;
+        float vibratoStep = 0.0f, vibratoDelay = 0.0f, vibratoFadeRate = 0.0f;
+        float vibratoDepth = 0.0f, wheelDepth = 0.0f, bendRange = 2.0f, pitchOffset = 0.0f;
+        float stackPhase = 0.0f;
+        float oscTone = 0.08f;
         float fmAmount = 0.0f;
         float syncAmount = 0.0f;
         float gateLength = 8.0f;
@@ -324,6 +348,8 @@ private:
         float noiseLevel = 0.0f;
         float ringModAmount = 0.0f;
         float envCurve = 0.0f;
+        bool logEnv = true;
+        MusicalContour contour;
         float cutoff = 1200.0f;
         float cutoff2 = 2200.0f;
         float resonance = 0.4f;
@@ -471,7 +497,10 @@ private:
     RenderParameters baseParams;
     bool wasPlaying = false;
     int fadeSamples = 192;
-    std::array<std::array<std::atomic<float>*, 3>, vecPadCount> padControls {};
+    std::array<std::array<std::atomic<float>*, 6>, vecPadCount> padControls {};
+    std::atomic<float>* kitSelector = nullptr;
+    std::atomic<float>* mixSelector = nullptr;
+    [[nodiscard]] static juce::String linnVariantId (int pad) { return "VECKITVOICE_" + juce::String (pad + 1); }
     std::array<std::array<std::atomic<float>*, 7>, 6> matrixControls {};
     std::atomic<float>* cutoffControl = nullptr;
     std::atomic<bool> cutoffDirty { false };
@@ -479,7 +508,37 @@ private:
     std::atomic<unsigned> parameterEpoch { 0 };
     const juce::StringArray programNames = presetChoicesForFlavor();
     juce::AudioFormatManager audioFormatManager;
-    std::vector<ExternalPadDefinition> externalPads;
+    // Keep the virtual machines independent of the main sample selection.
+    // Its indices belong to saved projects and must never be re-ordered.
+    using PadBank = std::array<std::vector<std::shared_ptr<const ExternalSampleData>>, vecPadCount>;
+    static constexpr int builtInKits = 10;
+    static constexpr int lmStudioKit = 2;
+    static constexpr int ldStudioKit = 8;
+    // Retain the original host's eleven normalised VECKIT values, including
+    // 1.0 for the user's kit. The two performance sounds are a separate layer.
+    static constexpr int localKit = 10, consoleKit = 11, localMix = 12;
+    struct PadCatalogue
+    {
+        struct SampleEntry
+        {
+            juce::Time modified;
+            juce::int64 bytes = 0;
+            std::weak_ptr<const ExternalSampleData> audio;
+        };
+        juce::File root;
+        std::vector<ExternalPadDefinition> pads;
+        std::array<PadBank, builtInKits> factory;
+        PadBank linn, printed;
+        bool linnReady = false, printReady = false, mainReady = false;
+        // 24-tap, polyphase reconstruction only for the new 32 kHz waves.
+        struct Kernel { float taps[24]; };
+        std::array<std::array<Kernel, 65>, 24> kernels;
+        std::mutex lookup;
+        std::map<juce::String, SampleEntry> sounds;
+    };
+    static void loadFactoryKits (PadCatalogue&);
+    [[nodiscard]] const PadBank* kitAt (int index) const noexcept;
+    std::shared_ptr<PadCatalogue> padCatalogue;
     std::array<std::shared_ptr<const ExternalSampleData>, vecPadCount> externalPadSamples {};
     std::shared_ptr<const PianoSampleLibrary> pianoSampleLibrary;
     std::shared_ptr<const AcousticSampleLibrary> acousticSampleLibrary;
@@ -532,6 +591,13 @@ private:
     bool arpSwingPhase = false;
     bool arpWasEnabled = false;
     juce::Array<int> heldNotes;
+    std::array<float, 128> heldVelocities {};
+    float previousPitch = -1.0f, wheel = 0.0f, bend = 0.0f;
+    bool noteStartedAtThisSample = false;
+    juce::SmoothedValue<float> expressionPitch, expressionVibrato;
+    float pitchNow = 0.0f, depthNow = 0.0f;
+    void resetExpression() noexcept;
+    void setExpressionTargets() noexcept;
     juce::MidiKeyboardState keyboardState;
     std::atomic<int> pendingPresetIndex { -1 };
     std::atomic<bool> pendingExternalPadReload { false };
@@ -617,6 +683,17 @@ private:
         return isDrumFlavor() || isAcousticFlavor();
     }
 
+    [[nodiscard]] static constexpr bool supportsStack() noexcept
+    {
+        return ! isDrumFlavor() && ! isAcousticFlavor() && buildFlavor() != InstrumentFlavor::sampler;
+    }
+
+    [[nodiscard]] static constexpr bool hasOscTone() noexcept
+    {
+        return supportsStack() && buildFlavor() != InstrumentFlavor::padSynth
+            && buildFlavor() != InstrumentFlavor::leadSynth;
+    }
+
     [[nodiscard]] static constexpr bool isMonophonicFlavor() noexcept
     {
         return buildFlavor() == InstrumentFlavor::bassSynth
@@ -698,12 +775,11 @@ private:
     float renderVoiceSample (VoiceState& voice, SampleModulationSums& sampleModSums);
     float renderDrumVoiceSample (VoiceState& voice);
     float renderExternalPadVoiceSample (VoiceState& voice);
-    float oscSample (VoiceState& voice, float baseFreq, OscType type, float syncAmount, float pulseWidth);
-    float oscSampleForState (float& phase, float& syncPhase, float& samplePos, float baseFreq, OscType type, float syncAmount, float pulseWidth, float& beatPhase);
+    float oscSampleForState (float& phase, float& samplePos, float baseFreq, OscType type, float syncAmount, float fmIndex, float pulseWidth, float& beatPhase);
+    float waveformAt (float phase, float frequency, OscType type, float clampedPulseWidth, float& beatPhase);
     float basicOscSample (float& phase, float frequency, OscType type, float pulseWidth, float& beatPhase);
     float wavetableOscSample (float& phase, float frequency, float shape, int variant);
     float hypersawSample (float phase, float increment, float shape, float& beatPhase) const;
-    float fmOperator (VoiceState& voice, float baseFreq, float amount);
     float lfoValue (int shape, float phase) const;
     void prepareSampleBanks();
     void buildGeneratedSampleBank (int bankIndex);

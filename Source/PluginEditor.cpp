@@ -231,7 +231,9 @@ struct Dial final : Slider
         return id.startsWith ("AMP") && id != "AMPSUSTAIN"
             || id.startsWith ("FILT") && (id.endsWith ("ATTACK") || id.endsWith ("RELEASE") || id.endsWith ("DECAY"))
             || id == "DELAYTIME" || id == "OSCGATE" || id == "PORTAMENTO"
-            || id.containsIgnoreCase ("SUSTAIN_") || id.containsIgnoreCase ("RELEASE_");
+            || id == "VIBDELAY" || id == "VIBFADE"
+            || id.containsIgnoreCase ("SUSTAIN_") || id.containsIgnoreCase ("RELEASE_")
+            || id.startsWith ("VECPADATTACK_");
     }
     bool isPercent() const
     {
@@ -240,11 +242,16 @@ struct Dial final : Slider
     }
     String getTextFromValue (double v) override
     {
+        if (id.startsWith ("VECPADTUNE_")) return String (v, 2) + " st";
+        if (id.startsWith ("VECPADSUSTAIN_") && v >= 119.995) return "Full hit";
+        if (id.startsWith ("VECPADATTACK_")) return String (v * 1000.0, v < .01 ? 2 : 1) + " ms";
         if (isTime()) return v < 1 ? String (roundToInt (v*1000)) + " ms" : String (v, 2) + " s";
         if (id.startsWith ("CUTOFF") || id.endsWith ("FREQ"))
             return v >= 1000 ? String (v / 1000, 2) + " kHz" : String (roundToInt (v)) + " Hz";
         if (id.endsWith ("RATE") || id == "PADMOTION") return String (v, 2) + " Hz";
         if (id.endsWith ("GAIN")) return String (v, 1) + " dB";
+        if (id == "PITCHOFFSET" || id == "BENDRANGE") return String (v, id == "BENDRANGE" ? 0 : 2) + " st";
+        if (id == "VIBDEPTH" || id == "WHEELDEPTH") return String (v, 1) + " ct";
         if (id.endsWith ("SEMITONE") || id.startsWith ("DRUMTUNE")) return String (v, 1) + " st";
         if (getInterval() == 1.0) return String (roundToInt (v));
         if (isPercent()) return String (v*100.0, std::abs (v) < .1 ? 1 : 0) + " %";
@@ -253,9 +260,11 @@ struct Dial final : Slider
     double getValueFromText (const String& value) override
     {
         auto t = value.trim().toLowerCase();
+        if (id.startsWith ("VECPADSUSTAIN_") && t.startsWith ("full")) return 120.0;
         double v = t.getDoubleValue();
         if (t.contains ("khz") || t.endsWith ("k")) return v*1000;
         if (t.endsWith ("ms")) return v/1000;
+        if (id.startsWith ("VECPADATTACK_") && ! t.endsWith ("s")) return v/1000;
         if (t.endsWith ("%") || (isPercent() && id != "PADMOTION")) return v/100;
         return v;
     }
@@ -306,6 +315,10 @@ struct Control : Component
             dial->setDoubleClickReturnValue (true, parameter->convertFrom0to1 (parameter->getDefaultValue()));
             // Drag in perceptually useful increments without changing host automation.
             if (id.startsWith ("CUTOFF")) dial->setSkewFactorFromMidPoint (1500.0);
+            else if (id == "PORTAMENTO" || id == "VIBDELAY" || id == "VIBFADE")
+                dial->setSkewFactorFromMidPoint (.16);
+            else if (id == "VIBDEPTH" || id == "WHEELDEPTH")
+                dial->setSkewFactorFromMidPoint (22.0);
             else if (id == "OSCGATE" || id == "DELAYTIME") dial->setSkewFactorFromMidPoint (.4);
             else if (dial->isTime() && dial->getMaximum() == 10) dial->setSkewFactorFromMidPoint (.35);
         }
@@ -357,12 +370,14 @@ struct Envelope : Component
         int i = 0;
         for (auto id : { "ATTACK", "DECAY", "SUSTAIN", "RELEASE" })
             params[(size_t)i++] = p.apvts.getRawParameterValue (prefix + id);
+        params[4] = p.apvts.getRawParameterValue ("ENVCURVE");
+        params[5] = p.apvts.getRawParameterValue ("LOGENV");
         refresh();
     }
     void refresh()
     {
-        std::array<float, 4> values {};
-        for (size_t i = 0; i < 4; ++i) if (params[i]) values[i] = params[i]->load();
+        std::array<float, 6> values {};
+        for (size_t i = 0; i < values.size(); ++i) if (params[i]) values[i] = params[i]->load();
         if (values != envelope) { envelope = values; repaint(); }
     }
     void paint (Graphics& g) override
@@ -374,11 +389,27 @@ struct Envelope : Component
         for (int j=1; j<4; ++j) g.drawHorizontalLine (roundToInt (r.getY()+r.getHeight()*j/4), r.getX(), r.getRight());
         const auto a = std::sqrt (envelope[0]), d = std::sqrt (envelope[1]), rel = std::sqrt (envelope[3]);
         const auto scale = r.getWidth() / (a + d + rel + .8f);
-        const float y = r.getBottom() - r.getHeight()*envelope[2];
+        MusicalContour contour;
+        contour.set (envelope[4]);
+        const bool logMode = envelope[5] >= .5f;
+        const auto level = [=] (float x) { return logMode ? x : MusicalContour::classic (x, envelope[4]); };
+        const float y = r.getBottom() - r.getHeight()*level (envelope[2]);
         const Point<float> peak (r.getX() + a*scale, r.getY()), sustain (peak.x+d*scale, y), end (r.getRight()-rel*scale, y);
         Path p;
         p.startNewSubPath (r.getBottomLeft());
-        p.lineTo (peak); p.lineTo (sustain); p.lineTo (end); p.lineTo (r.getBottomRight());
+        auto segment = [&] (float x0, float x1, float from, float to, bool rising)
+        {
+            for (int i = 1; i <= 64; ++i)
+            {
+                const float t = i / 64.0f;
+                float fraction = logMode ? (rising ? contour.attack (t) : 1.0f - contour.tail (t)) : t;
+                p.lineTo (x0 + (x1 - x0) * t, r.getBottom() - r.getHeight() * level (from + (to - from) * fraction));
+            }
+        };
+        segment (r.getX(), peak.x, 0, 1, true);
+        segment (peak.x, sustain.x, 1, envelope[2], false);
+        p.lineTo (end);
+        segment (end.x, r.getRight(), envelope[2], 0, false);
         g.setColour (accent);
         g.strokePath (p, PathStrokeType (1.8f));
         for (auto point : {peak, sustain, end}) g.fillEllipse (point.x-2.5f,point.y-2.5f,5,5);
@@ -387,8 +418,8 @@ struct Envelope : Component
         g.fillPath (p);
     }
     Colour accent;
-    std::array<std::atomic<float>*, 4> params {};
-    std::array<float, 4> envelope {};
+    std::array<std::atomic<float>*, 6> params {};
+    std::array<float, 6> envelope {};
 };
 
 struct Group : Component
@@ -548,7 +579,7 @@ Colour accentFor (const String& name)
 }
 
 
-class AdvancedVSTiAudioProcessorEditor::Surface final : public Component, private Timer
+class AdvancedVSTiAudioProcessorEditor::Surface final : public Component, private Timer, private AsyncUpdater
 {
 public:
     explicit Surface (Processor& owner)
@@ -597,7 +628,34 @@ public:
         bypassAutomation.setTooltip("Suspend Mutagen instrument automation and keep manual changes. Switch off to follow the lanes again.");
         addAndMakeVisible(bypassAutomation);
         automationAttachment=std::make_unique<State::ButtonAttachment>(p.apvts,"AUTOMATIONBYPASS",bypassAutomation);
-        if (vec) buildPads();
+        if (vec)
+        {
+            buildPads();
+            preset.setName ("Drum kit preset");
+            preset.setTooltip ("Choose a modelled kit or return to the main samples. Arrows change the selected pad's articulation.");
+            preset.setScrollWheelEnabled (false);
+            auto kits = p.drumKitNames();
+            if (! p.hasLinnKit()) kits.set (kits.size() - 1, "Local / use Studio");
+            // Keep all old kit IDs stable, including the optional local kit.
+            // The first two menu rows recall a kit and the console voicing together.
+            preset.addItem ("Linn Mix", 12);
+            if (p.hasLocalMix()) preset.addItem ("Linn Mix / Local", 13);
+            else { preset.addItem ("Local / use Linn Mix", 13); preset.setItemEnabled (13, false); }
+            preset.addSeparator();
+            preset.addItemList (kits, 1);
+            preset.setItemEnabled (1, p.hasMainKit());
+            preset.setItemEnabled (kits.size(), p.hasLinnKit());
+            addAndMakeVisible (preset);
+            preset.setSelectedId (p.currentKit()+1, dontSendNotification);
+            preset.onChange = [this]
+            {
+                p.selectKit (preset.getSelectedId()-1);
+                updateSamples();
+            };
+            auto update = [this] (float) { triggerAsyncUpdate(); };
+            kitWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECKIT"), update);
+            mixWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECCONSOLE"), update);
+        }
         else if (drum) buildMachine();
         else
         {
@@ -620,6 +678,7 @@ public:
             octave = name.contains ("Bass") || acid ? 1 : 3;
             if (virus) buildVirus();
             else buildVoice();
+            buildPitch();
         }
         pageIndex=0;
         showPage (0);
@@ -629,6 +688,7 @@ public:
 
     ~Surface() override
     {
+        cancelPendingUpdate();
         stopTimer();
         p.editorMeterActive.store (false);
         setLookAndFeel (nullptr);
@@ -696,6 +756,35 @@ private:
         g.graph (family);
     }
 
+    void buildPitch()
+    {
+        auto& pg = page ("Pitch");
+        pg.row (1);
+        auto& glide = pg.group ("Portamento");
+        glide.add ("GLIDEMODE", "Glide mode", 1.25f);
+        glide.add ("PORTAMENTO", "Time");
+        glide.add ("MONOENABLE", "Mono");
+        if (p.apvts.getParameter ("STACKVOICES") != nullptr)
+        {
+            auto& stack = pg.group ("Unison and tone", 1.3f);
+            stack.add ("STACKVOICES", "Voice stack", 1.18f);
+            stack.add ("DETUNE", "Detune");
+            stack.add ("STACKPHASE", "Phase spread");
+            stack.add ("OSCTONE", "Brightness");
+        }
+        pg.row (1);
+        auto& vibrato = pg.group ("Vibrato");
+        vibrato.add ("VIBRATE", "Rate");
+        vibrato.add ("VIBDEPTH", "Depth");
+        vibrato.add ("VIBDELAY", "Delay");
+        vibrato.add ("VIBFADE", "Fade in");
+        pg.row (1);
+        auto& expression = pg.group ("Pitch and performance");
+        expression.add ("PITCHOFFSET", "Pitch offset");
+        expression.add ("BENDRANGE", "Bend range");
+        expression.add ("WHEELDEPTH", "Wheel depth");
+    }
+
     void buildVoice()
     {
         auto& tone=page ("Instrument");
@@ -728,6 +817,12 @@ private:
         auto& shape=page ("Envelopes");
         shape.row (1); envelope (shape,"AMP","Amplitude");
         shape.row (1); envelope (shape,"FILT","Filter");
+        shape.row (1);
+        auto& contour = shape.group ("Contour");
+        contour.add ("LOGENV", "Log ADSR");
+        contour.add ("ENVCURVE", "Curve");
+        contour.add ("FILTERENVAMOUNT", "Env amount");
+        contour.add ("OSCGATE", "Note gate");
 
         auto& fx=page ("Effects");
         fx.row (1);
@@ -1032,10 +1127,13 @@ private:
         {
             const auto state=p.getExternalPadState (i);
             makePad (state.title,state.midiNote);
-            auto* g=padControls.add (new Group (p,lf,"Pad envelope"));
+            auto* g=padControls.add (new Group (p,lf,"Pad sound"));
             g->add (p.externalPadLevelParameterId (i),"Level");
+            g->add (p.padTuningId (i),"Tune");
+            g->add (p.padAttackId (i),"Attack");
             g->add (p.externalPadSustainParameterId (i),"Hold");
             g->add (p.externalPadReleaseParameterId (i),"Release");
+            g->add ("LOGENV", "Log tails");
             addChildComponent (*g);
         }
         if (!pads.isEmpty())
@@ -1046,6 +1144,16 @@ private:
         }
     }
 
+    void handleAsyncUpdate() override
+    {
+        if (vec)
+        {
+            preset.setSelectedId (p.currentKit()+1, dontSendNotification);
+            updateSamples();
+            repaint (header);
+        }
+    }
+
     void updateSamples()
     {
         for (int i=0;i<pads.size();++i)
@@ -1053,8 +1161,11 @@ private:
             auto& button=*pads[i];
             const auto state=p.getExternalPadState (i);
             const float gain=p.apvts.getParameter (p.externalPadLevelParameterId (i))->getValue();
-            if (state.sample!=button.sample || button.level!=gain)
+            if (state.sample!=button.sample || state.title!=button.title || button.level!=gain
+                || displayedKit!=state.preset)
             {
+                button.title=state.title;
+                button.setName (state.title + " " + state.note);
                 button.sample=state.sample;
                 button.setTooltip (state.title+"  /  "+state.preset+"  /  "+state.sample);
                 button.level=gain;
@@ -1070,8 +1181,8 @@ private:
                 repaint (header);
             }
         }
+        if (vec) displayedKit=sampleBank;
     }
-
 
     void buildVirus()
     {
@@ -1152,6 +1263,7 @@ private:
         env.row(1);envelope(env,"FILT","Filter");
         env.row(1);
         auto& depth=env.group("Contour");
+        depth.add ("LOGENV","Log ADSR");
         depth.add ("ENVCURVE","Curve");depth.add ("FILTERENVAMOUNT","Env amount");depth.add ("OSCGATE","Note gate");
         depth.add ("CUTOFF","Cutoff 1");depth.add ("CUTOFF2","Cutoff 2");depth.add ("MASTERLEVEL","Master");
 
@@ -1267,6 +1379,8 @@ private:
             next.setBounds (patch.removeFromRight (35)); patch.removeFromRight (5);
             preset.setBounds (patch);
         }
+        if (vec && kitWatch)
+            preset.setBounds (patch.removeFromLeft (jmin (205,patch.getWidth() * 3 / 5)));
         if (!vec && !drum)
         {
             auto bar=area.removeFromTop (39).reduced (12,0);
@@ -1285,7 +1399,7 @@ private:
         if (vec)
         {
             auto tools=area.removeFromBottom (137);
-            auto dials=tools.removeFromRight (roundToInt (getWidth()*.45f));
+            auto dials=tools.removeFromRight (roundToInt (getWidth()*.56f));
             for(auto* group:padControls)group->setBounds (dials);
             tools.removeFromRight (10);inspector=tools;
             auto nav=tools.reduced (17,12).removeFromBottom (36);
@@ -1332,12 +1446,14 @@ private:
         }
         if(vec && !pads.isEmpty())
         {
-            drawCaption (g,patch,sampleBank,16,muted,Justification::centred,true);
+            const auto group = preset.getSelectedId() > 1 && ! sampleBank.endsWith ("fallback")
+                             ? (patch.getWidth() < 165 ? "23 pads" : "23 pads   /   MIDI 36-58") : sampleBank;
+            drawCaption (g,patch,group,15,muted,Justification::centred,true);
             sheet(g,inspector,panel,edge);
             mutagenConsole::panel (g,inspector);
             auto r=inspector.reduced(17,12);
             auto nav=r.removeFromBottom(36);nav.removeFromLeft(100);
-            drawCaption (g,nav,"Change sample",15,muted);
+            drawCaption (g,nav,prev.isEnabled() || next.isEnabled() ? "Change sample" : "Single sample",15,muted);
             drawCaption (g,r.removeFromTop(26),pads[selectedPad]->title+"     "+pads[selectedPad]->note,16,lf.accent,Justification::centredLeft,true);
             drawCaption (g,r.translated(0,-4),sampleName,19,ink,Justification::centredLeft,true);
         }
@@ -1360,12 +1476,13 @@ private:
     }
 
     Processor& p;
-    String name,sampleBank,sampleName;
+    String name,sampleBank,sampleName,displayedKit;
     Style lf;
     Key prev,next,listen,panic,lower,upper,hold,random,bypassAutomation;
     std::unique_ptr<State::ButtonAttachment> automationAttachment;
     ComboBox preset;
     std::unique_ptr<State::ComboBoxAttachment> presetAttachment;
+    std::unique_ptr<ParameterAttachment> kitWatch, mixWatch;
     OwnedArray<Key> tabs, oscSelect;
     OwnedArray<Page> pages;
     OwnedArray<Pad> pads;

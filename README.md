@@ -1,6 +1,33 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
-This folder adds a JUCE-based VST instrument scaffold with these implemented blocks:
+## Mutagen Studio 0.4.4
+
+Pick **Linn Mix** at the top of the VEC kit menu to play the layered kick,
+gated backbeat and tuned toms straight from the pads. For separate channels,
+choose **LinnDrum / Studio** and step through the articulations. The direct
+hits leave space for your own EQ, compression and room. Each pad has its own
+tuning, level, attack, hold and release.
+
+The ten embedded kits contain 429 articulations on MIDI notes 36 through 58.
+They include two LM-1 style kits, two LinnDrum style kits, the console mix,
+Midnight, Detroit, Sunset, Pulse and a soundstage for doors, storms and other
+effects. The included sounds are original synthesis. No hardware ROM, sample
+pack or session recording is needed. Any optional local banks stay on the
+computer where you installed them. Missing local banks use a factory fallback.
+
+The checked-in sound bank lets a clean build run without Python. To regenerate
+it, run `python tools/RenderDrumMachines.py` with NumPy and SciPy installed.
+The plug-in decodes the shared bank before playback and latches each sound at
+note-on. Existing kit indices stay in place. In hosts with a generic editor,
+enable **Linn Mix** on **LinnDrum / Studio** for the printed sound.
+
+## Instrument controls
+
+The pitched instruments add a performance page for glide and vibrato. Use
+the envelope graph to compare linear and log contours. Earlier sessions
+recall their saved contour. Controls vary by instrument.
+
+The shared JUCE engine provides the following building blocks.
 
 - Oscillator types: sine, saw, square, noise, sample (internal placeholder sample buffer).
 - Unison voice stacking + detune.

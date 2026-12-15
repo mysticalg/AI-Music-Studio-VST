@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(AdvancedVSTi VERSION 0.2.0)
+project(AdvancedVSTi VERSION 0.4.4)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -58,6 +58,12 @@ if(EXISTS "${AIMS_TR909_IMAGE}")
   set(AIMS_HAS_TR909_IMAGE 1)
 endif()
 juce_add_binary_data(AIMusicStudioVirusAssets SOURCES ${AIMS_ASSET_SOURCES} Source/Hardware.png)
+
+# Link the original modelled kits only into VEC. The sound bank is rendered
+# offline by tools/RenderDrumMachines.py and needs no Python runtime to play.
+juce_add_binary_data(MutagenMachineAssets HEADER_NAME MutagenMachines.h
+    NAMESPACE MutagenMachines SOURCES Source/DrumMachines.mtg)
+set_target_properties(MutagenMachineAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
 option(AIMS_BUILD_SCREENSHOT_EXPORTERS "Build helper executables that render UI screenshots for the GitHub Pages catalog." OFF)
 
@@ -163,6 +169,7 @@ add_ai_music_vst3(AISampler "AI Sampler" ASmp 7 com.aimusicstudio.aisampler)
 add_ai_music_vst3(AI808Machine "AI 808 Machine" A808 8 com.aimusicstudio.ai808machine)
 add_ai_music_vst3(AITB303 "AI TB303" ATB3 9 com.aimusicstudio.aitb303)
 add_ai_music_vst3(AIVEC1DrumPads "AI VEC1 Drum Pads" AVPD 10 com.aimusicstudio.aivec1drumpads)
+target_link_libraries(AIVEC1DrumPads PRIVATE MutagenMachineAssets)
 add_ai_music_vst3(AIPiano "AI Piano" AIPn 11 com.aimusicstudio.aipiano)
 add_ai_music_vst3(AIStrings "AI Strings" AISe 12 com.aimusicstudio.aistrings)
 add_ai_music_vst3(AIViolin "AI Violin" AIVl 13 com.aimusicstudio.aiviolin)
@@ -183,6 +190,7 @@ if(AIMS_BUILD_SCREENSHOT_EXPORTERS)
   add_ai_music_screenshot_exporter(AI808Machine "AI 808 Machine" 8)
   add_ai_music_screenshot_exporter(AITB303 "AI TB303" 9)
   add_ai_music_screenshot_exporter(AIVEC1DrumPads "AI VEC1 Drum Pads" 10)
+  target_link_libraries(AIVEC1DrumPadsScreenshotExporter PRIVATE MutagenMachineAssets)
   add_ai_music_screenshot_exporter(AIPiano "AI Piano" 11)
   add_ai_music_screenshot_exporter(AIStrings "AI Strings" 12)
   add_ai_music_screenshot_exporter(AIViolin "AI Violin" 13)
