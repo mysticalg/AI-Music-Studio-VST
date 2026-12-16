@@ -3234,10 +3234,10 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
             const auto release = std::exp (-juce::jmax (0.0f, t - (acousticLengthSec - (pizzicato > 0.5f ? 0.22f : 0.9f)))
                                            * (pizzicato > 0.5f ? 5.6f : 2.4f));
             const auto vib = std::sin (twoPi * phaseE) * vibrato * (0.25f + 0.75f * contour);
-            phaseA = std::fmod (phaseA + ((196.0f * (1.0f + vib)) / sampleRateF), 1.0f);
-            phaseB = std::fmod (phaseB + ((196.0f * 2.01f * (1.0f + vib * 0.55f)) / sampleRateF), 1.0f);
-            phaseC = std::fmod (phaseC + ((196.0f * 3.02f * (1.0f + vib * 0.35f)) / sampleRateF), 1.0f);
-            phaseD = std::fmod (phaseD + ((196.0f * 4.05f) / sampleRateF), 1.0f);
+            phaseA = std::fmod (phaseA + ((generatedRootHz() * (1.0f + vib)) / sampleRateF), 1.0f);
+            phaseB = std::fmod (phaseB + ((generatedRootHz() * 2.01f * (1.0f + vib * 0.55f)) / sampleRateF), 1.0f);
+            phaseC = std::fmod (phaseC + ((generatedRootHz() * 3.02f * (1.0f + vib * 0.35f)) / sampleRateF), 1.0f);
+            phaseD = std::fmod (phaseD + ((generatedRootHz() * 4.05f) / sampleRateF), 1.0f);
             stateA += (noise - stateA) * (0.05f + bowNoise * 0.04f);
 
             const auto width = std::sin (twoPi * phaseF) * section;
@@ -3296,11 +3296,11 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
             const auto swell = juce::jlimit (0.0f, 1.0f, t / (0.08f + section * 0.1f));
             const auto release = std::exp (-juce::jmax (0.0f, t - (acousticLengthSec - 0.7f)) * 2.8f);
             const auto vib = std::sin (twoPi * phaseE) * vibrato * (0.3f + 0.7f * swell);
-            phaseA = std::fmod (phaseA + ((196.0f * (1.0f + vib)) / sampleRateF), 1.0f);
-            phaseB = std::fmod (phaseB + ((196.0f * 2.01f * (1.0f + vib * 0.6f)) / sampleRateF), 1.0f);
-            phaseC = std::fmod (phaseC + ((196.0f * 3.04f * (1.0f + vib * 0.45f)) / sampleRateF), 1.0f);
-            phaseD = std::fmod (phaseD + ((196.0f * 4.08f * (1.0f + vib * 0.25f)) / sampleRateF), 1.0f);
-            phaseF = std::fmod (phaseF + (98.0f / sampleRateF), 1.0f);
+            phaseA = std::fmod (phaseA + ((generatedRootHz() * (1.0f + vib)) / sampleRateF), 1.0f);
+            phaseB = std::fmod (phaseB + ((generatedRootHz() * 2.01f * (1.0f + vib * 0.6f)) / sampleRateF), 1.0f);
+            phaseC = std::fmod (phaseC + ((generatedRootHz() * 3.04f * (1.0f + vib * 0.45f)) / sampleRateF), 1.0f);
+            phaseD = std::fmod (phaseD + ((generatedRootHz() * 4.08f * (1.0f + vib * 0.25f)) / sampleRateF), 1.0f);
+            phaseF = std::fmod (phaseF + ((generatedRootHz() * 0.5f) / sampleRateF), 1.0f);
             stateB += (noise - stateB) * 0.065f;
 
             float sample = (std::sin (twoPi * phaseA) * 0.54f)
@@ -3358,10 +3358,10 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
             const auto release = std::exp (-juce::jmax (0.0f, t - (acousticLengthSec - 0.55f)) * 3.0f);
             phaseE = std::fmod (phaseE + (5.2f / sampleRateF), 1.0f);
             const auto vib = std::sin (twoPi * phaseE) * vibrato * (0.2f + 0.8f * swell);
-            phaseA = std::fmod (phaseA + ((523.2511f * (1.0f + vib)) / sampleRateF), 1.0f);
-            phaseB = std::fmod (phaseB + ((523.2511f * 2.0f * (1.0f + vib * 0.45f)) / sampleRateF), 1.0f);
-            phaseC = std::fmod (phaseC + ((523.2511f * 3.05f) / sampleRateF), 1.0f);
-            phaseD = std::fmod (phaseD + ((523.2511f * 4.1f) / sampleRateF), 1.0f);
+            phaseA = std::fmod (phaseA + ((generatedRootHz() * (1.0f + vib)) / sampleRateF), 1.0f);
+            phaseB = std::fmod (phaseB + ((generatedRootHz() * 2.0f * (1.0f + vib * 0.45f)) / sampleRateF), 1.0f);
+            phaseC = std::fmod (phaseC + ((generatedRootHz() * 3.05f) / sampleRateF), 1.0f);
+            phaseD = std::fmod (phaseD + ((generatedRootHz() * 4.1f) / sampleRateF), 1.0f);
             stateA += (noise - stateA) * (0.028f + warmth * 0.03f);
 
             float sample = (std::sin (twoPi * phaseA) * 0.76f)
@@ -3419,12 +3419,12 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
             const auto swell = juce::jlimit (0.0f, 1.0f, t / 0.06f);
             const auto release = std::exp (-juce::jmax (0.0f, t - (acousticLengthSec - 0.6f)) * 2.8f);
             phaseE = std::fmod (phaseE + (5.0f / sampleRateF), 1.0f);
-            phaseF = std::fmod (phaseF + (110.0f / sampleRateF), 1.0f);
+            phaseF = std::fmod (phaseF + ((generatedRootHz() * 0.5f) / sampleRateF), 1.0f);
             const auto vib = std::sin (twoPi * phaseE) * vibrato * (0.2f + 0.8f * swell);
-            phaseA = std::fmod (phaseA + ((220.0f * (1.0f + vib)) / sampleRateF), 1.0f);
-            phaseB = std::fmod (phaseB + ((220.0f * 2.0f * (1.0f + vib * 0.5f)) / sampleRateF), 1.0f);
-            phaseC = std::fmod (phaseC + ((220.0f * 3.02f) / sampleRateF), 1.0f);
-            phaseD = std::fmod (phaseD + ((220.0f * 5.0f) / sampleRateF), 1.0f);
+            phaseA = std::fmod (phaseA + ((generatedRootHz() * (1.0f + vib)) / sampleRateF), 1.0f);
+            phaseB = std::fmod (phaseB + ((generatedRootHz() * 2.0f * (1.0f + vib * 0.5f)) / sampleRateF), 1.0f);
+            phaseC = std::fmod (phaseC + ((generatedRootHz() * 3.02f) / sampleRateF), 1.0f);
+            phaseD = std::fmod (phaseD + ((generatedRootHz() * 5.0f) / sampleRateF), 1.0f);
             stateA += (noise - stateA) * 0.055f;
 
             const auto growlWave = std::sin ((twoPi * phaseA) + (std::sin (twoPi * phaseE) * (1.2f + growl * 1.6f)));
@@ -3481,12 +3481,12 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
                                                     float& phaseE, float& phaseF, float& stateA, float& stateB)
         {
             juce::ignoreUnused (stateA);
-            phaseA = std::fmod (phaseA + (65.4064f / sampleRateF), 1.0f);
-            phaseB = std::fmod (phaseB + ((65.4064f * 2.0f) / sampleRateF), 1.0f);
-            phaseC = std::fmod (phaseC + ((65.4064f * 3.01f) / sampleRateF), 1.0f);
-            phaseD = std::fmod (phaseD + ((65.4064f * 5.02f) / sampleRateF), 1.0f);
-            phaseE = std::fmod (phaseE + ((65.4064f * 0.5f) / sampleRateF), 1.0f);
-            phaseF = std::fmod (phaseF + (130.8128f / sampleRateF), 1.0f);
+            phaseA = std::fmod (phaseA + (generatedRootHz() / sampleRateF), 1.0f);
+            phaseB = std::fmod (phaseB + ((generatedRootHz() * 2.0f) / sampleRateF), 1.0f);
+            phaseC = std::fmod (phaseC + ((generatedRootHz() * 3.01f) / sampleRateF), 1.0f);
+            phaseD = std::fmod (phaseD + ((generatedRootHz() * 5.02f) / sampleRateF), 1.0f);
+            phaseE = std::fmod (phaseE + ((generatedRootHz() * 0.5f) / sampleRateF), 1.0f);
+            phaseF = std::fmod (phaseF + ((2.0f * generatedRootHz()) / sampleRateF), 1.0f);
             const auto env = std::exp (-t * (0.92f + muted * 0.85f));
             const auto attackEnv = attack * std::exp (-t * (34.0f + muted * 26.0f));
             stateB += (noise - stateB) * 0.12f;
@@ -3495,7 +3495,8 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
                            + (std::sin (twoPi * phaseB) * 0.16f * brightness)
                            + (std::sin (twoPi * phaseC) * 0.09f * brightness)
                            + (std::sin (twoPi * phaseD) * 0.05f * brightness * std::exp (-t * 2.1f));
-            sample = (sample * env) + (std::sin (twoPi * phaseE) * round * 0.18f) + (std::sin (twoPi * phaseF) * body * 0.14f);
+            sample = (sample + std::sin (twoPi * phaseE) * round * 0.18f
+                             + std::sin (twoPi * phaseF) * body * 0.14f) * env;
             sample += noise * 0.1f * attackEnv;
             sample += stateB * 0.05f * attackEnv;
             return softSaturate (sample * 1.1f) * (1.0f - muted * 0.1f);
@@ -4260,6 +4261,12 @@ float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& sample
         const auto totalSamples = loadedSample.getNumSamples();
         const auto loopStart = juce::jlimit (0, totalSamples - 1, juce::roundToInt (renderParams.sampleStart * static_cast<float> (totalSamples - 1)));
         const auto loopEnd = juce::jlimit (loopStart + 1, totalSamples, juce::roundToInt (renderParams.sampleEnd * static_cast<float> (totalSamples)));
+        // A held plucked string must not attack a second time on high notes.
+        // Retain sample looping when the user deliberately sets a short slice.
+        const auto pluckedString = buildFlavor() == InstrumentFlavor::bassGuitar
+                                && loopStart == 0 && renderParams.sampleEnd >= 0.9599f;
+        if (pluckedString && samplePos >= static_cast<float> (loopEnd))
+            return 0.0f;
         if (samplePos < static_cast<float> (loopStart) || samplePos >= static_cast<float> (loopEnd))
             samplePos = static_cast<float> (loopStart);
 
@@ -4278,6 +4285,12 @@ float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& sample
         const auto crossfadeSamples = juce::jlimit (16, 256, loopLength / 3);
         const auto distanceToLoopEnd = static_cast<float> (loopEnd) - samplePos;
 
+        if (pluckedString)
+        {
+            const auto fade = juce::jmin (1.0f, distanceToLoopEnd / (0.035f * static_cast<float> (currentSampleRate)));
+            samplePos += baseFreq / generatedRootHz();
+            return sample * fade;
+        }
         if (crossfadeSamples > 0 && distanceToLoopEnd <= static_cast<float> (crossfadeSamples))
         {
             const auto wrappedPosition = static_cast<float> (loopStart)
@@ -4287,7 +4300,10 @@ float AdvancedVSTiAudioProcessor::oscSampleForState (float& phase, float& sample
             sample = juce::jmap (blend, sample, headSample);
         }
 
-        const auto playbackRatio = juce::jlimit (0.125f, 8.0f, baseFreq / 261.6256f);
+        // baseFreq was already bounded below Nyquist. A fixed 8x clamp
+        // collapses the upper register of low-rooted instruments to one note.
+        const auto playbackRatio = isAcousticFlavor() ? baseFreq / generatedRootHz()
+                                                     : juce::jlimit (0.125f, 8.0f, baseFreq / generatedRootHz());
         samplePos += playbackRatio;
         if (samplePos >= static_cast<float> (loopEnd))
         {
@@ -5587,7 +5603,13 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         }
         else
         {
-            s = smoothTowards ((s * (roundBank ? 0.8f : 0.82f)) + sub + thump + stringNoise + pickClick + fingerBloom,
+            // Keep the octave under the string on muted and upper-register
+            // notes. Its old constant amplitude outlived the fundamental.
+            const auto seconds = params.oscType == OscType::sample
+                               ? voice.samplePos / static_cast<float> (currentSampleRate) : voice.noteAge;
+            const auto bodyEnvelope = std::exp (-seconds * (mutedBank ? 2.0f : 1.15f));
+            const auto body = sub * 0.47f + fingerBloom + thump * 0.36f;
+            s = smoothTowards ((s * (roundBank ? 0.8f : 0.82f)) + body * bodyEnvelope + stringNoise + pickClick,
                                mutedBank ? 0.13f : 0.1f,
                                voice.toneState);
             s = softSaturate (s * (pickBank ? 1.18f : (roundBank ? 1.08f : 1.14f))) * 0.9f;

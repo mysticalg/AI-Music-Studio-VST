@@ -693,6 +693,23 @@ private:
                || buildFlavor() == InstrumentFlavor::organ;
     }
 
+    // Used both when synthesising the fallback bank and when reading it.
+    // SFZ regions have independent pitch centres and bypass this oscillator.
+    [[nodiscard]] static constexpr float generatedRootHz() noexcept
+    {
+        if constexpr (buildFlavor() == InstrumentFlavor::stringEnsemble
+                      || buildFlavor() == InstrumentFlavor::violin)
+            return 196.0f;
+        else if constexpr (buildFlavor() == InstrumentFlavor::flute)
+            return 523.2511f;
+        else if constexpr (buildFlavor() == InstrumentFlavor::saxophone)
+            return 220.0f;
+        else if constexpr (buildFlavor() == InstrumentFlavor::bassGuitar)
+            return 65.4064f;
+        else
+            return 261.6256f;
+    }
+
     [[nodiscard]] static constexpr bool supportsOffFilterChoice() noexcept
     {
         return isDrumFlavor() || isAcousticFlavor();

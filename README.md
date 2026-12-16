@@ -2,6 +2,15 @@
 
 ## Mutagen Studio 0.4.4
 
+The built-in strings, violin, flute, saxophone and bass guitar now track
+concert pitch across registers. The bass guitar keeps its octave layer
+under the pluck as it fades. Holding an upper note no longer triggers
+the pick a second time. Short custom sample loops still repeat.
+
+When opening older sessions made with these generated sounds, check
+any manual transposition used to compensate for the old tuning. External
+SFZ instruments retain their own key maps and tuning.
+
 Pick **Linn Mix** at the top of the VEC kit menu to play the layered kick,
 gated backbeat and tuned toms straight from the pads. For separate channels,
 choose **LinnDrum / Studio** and step through the articulations. The direct
