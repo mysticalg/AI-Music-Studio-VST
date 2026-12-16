@@ -347,6 +347,7 @@ private:
         float fmAmount = 0.0f;
         float syncAmount = 0.0f;
         float gateLength = 8.0f;
+        bool fullNote = false;
         float osc1Semitone = 0.0f;
         float osc1Detune = 0.0f;
         float osc1PulseWidth = 0.5f;

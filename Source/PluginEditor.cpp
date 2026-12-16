@@ -447,7 +447,9 @@ struct Control : Component
         {
             button = std::make_unique<Key> (title, lf.accent, Key::bypass);
             button->setClickingTogglesState (true);
-            button->setTooltip (parameter->getName (60));
+            button->setTooltip (id == "OSCFULLNOTE"
+                ? "Bypass the timed note gate. Hold the note until MIDI note-off, then play the envelope release."
+                : parameter->getName (60));
             addAndMakeVisible (*button);
             buttonAttachment = std::make_unique<State::ButtonAttachment> (p.apvts, id, *button);
         }
@@ -1440,6 +1442,7 @@ private:
         auto& depth=env.group("Contour");
         depth.add ("LOGENV","Log ADSR");
         depth.add ("ENVCURVE","Curve");depth.add ("FILTERENVAMOUNT","Env amount");depth.add ("OSCGATE","Note gate");
+        depth.add ("OSCFULLNOTE","Full note",1.12f);
         depth.add ("CUTOFF","Cutoff 1");depth.add ("CUTOFF2","Cutoff 2");depth.add ("MASTERLEVEL","Master");
 
         auto& lfos=page ("LFOs");

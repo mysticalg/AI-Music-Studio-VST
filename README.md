@@ -1,5 +1,12 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
+## Sustained notes in Virus Synth
+
+Enable **Full note** on the **Envelopes** page for pads and drones longer
+than the Note gate. Use Amp Sustain to set the held level. Note-off still
+starts the release. The switch defaults to off and leaves existing patches
+on their original timed gate.
+
 ## Personal sounds for AI VEC1 Drum Pads
 
 Open **Browse** on a pad, filter by pack or type part of a name, then

@@ -5858,7 +5858,8 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     voice.noteAge += 1.0f / static_cast<float> (currentSampleRate);
     auto gatePass = 1.0f;
     if constexpr (! isAcousticFlavor())
-        gatePass = voice.noteAge < juce::jlimit (0.01f, 8.0f, params.gateLength + voiceMod.gateLength) ? 1.0f : 0.0f;
+        if (! params.fullNote)
+            gatePass = voice.noteAge < juce::jlimit (0.01f, 8.0f, params.gateLength + voiceMod.gateLength) ? 1.0f : 0.0f;
 
     float rhythmGate = 1.0f;
     if (params.rhythmGateDepth != 0.0f)
@@ -5973,6 +5974,8 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
         renderParams.ringModAmount = paramValue (apvts, "RINGMOD");
     }
     renderParams.gateLength = paramValue (apvts, "OSCGATE");
+    if constexpr (buildFlavor() == InstrumentFlavor::advanced)
+        renderParams.fullNote = paramValue (apvts, "OSCFULLNOTE") >= 0.5f;
     renderParams.osc1Semitone = 0.0f;
     renderParams.osc1Detune = 0.0f;
     renderParams.osc1PulseWidth = 0.5f;
@@ -6907,7 +6910,7 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
         for (const auto* id : { "AUTOMATIONBYPASS", "FILTERBYPASS", "PADGAIN", "PADMOTION", "PADBODY", "PADAIR",
                                 "LOGENV", "OSCTONE", "GLIDEMODE", "MONOENABLE", "PORTAMENTO", "BENDRANGE", "PITCHOFFSET",
                                 "VIBRATE", "VIBDEPTH", "VIBDELAY", "VIBFADE", "WHEELDEPTH", "STACKVOICES", "STACKPHASE",
-                                "SESSIONVOICE" })
+                                "SESSIONVOICE", "OSCFULLNOTE" })
             if (auto* param = apvts.getParameter (id))
                 if (! restoredState.getChildWithProperty ("id", id).isValid())
                 {
@@ -7945,6 +7948,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
         params.push_back (std::make_unique<juce::AudioParameterChoice> ("SESSIONVOICE", "Session Voice",
             juce::StringArray { "Original", "Finger DI", "Pick DI", "Motor Bass", "Phase Relay", "Muted Wire",
                                 "Analog Horn", "Bow Ensemble", "Prism Lead", "Low Rev" }, 0));
+    // Preserve every existing VST parameter index. When enabled the amplitude
+    // envelope follows MIDI note-off, including its normal release stage.
+    if constexpr (buildFlavor() == InstrumentFlavor::advanced)
+        params.push_back (std::make_unique<juce::AudioParameterBool> ("OSCFULLNOTE", "Osc Full Note", false));
     return { params.begin(), params.end() };
 }
 
