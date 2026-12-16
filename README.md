@@ -1,5 +1,13 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
+## Personal sounds for AI VEC1 Drum Pads
+
+Open **Browse** on a pad, filter by pack or type part of a name, then
+select a hit to audition and assign it. **Use kit sound** returns just that
+pad to the current kit. Pitch, level and envelope controls work with either
+source. See [Personal pad library](docs/PersonalPads.md) to build or move
+a private collection.
+
 ## Mutagen Studio 0.4.4
 
 The built-in strings, violin, flute, saxophone and bass guitar now track

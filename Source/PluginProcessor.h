@@ -28,6 +28,12 @@ public:
         int midiNote = 36;
         bool canStepLeft = false;
         bool canStepRight = false;
+        int personalSlot = 0;
+    };
+
+    struct PersonalPadChoice
+    {
+        juce::String group, title, digest;
     };
 
     struct VirusPresetMetadata
@@ -82,6 +88,8 @@ public:
     [[nodiscard]] static juce::String padAttackId (int pad) { return "VECPADATTACK_" + juce::String (pad + 1); }
     [[nodiscard]] ExternalPadState getExternalPadState (int padIndex) const;
     void stepExternalPadSample (int padIndex, int delta);
+    [[nodiscard]] const std::vector<PersonalPadChoice>& personalPadChoices (int padIndex) const;
+    void selectPersonalPadSample (int padIndex, int slot);
     [[nodiscard]] juce::String externalPadLevelParameterId (int padIndex) const;
     [[nodiscard]] juce::String externalPadSustainParameterId (int padIndex) const;
     [[nodiscard]] juce::String externalPadReleaseParameterId (int padIndex) const;
@@ -542,6 +550,8 @@ private:
         };
         juce::File root;
         std::vector<ExternalPadDefinition> pads;
+        juce::File personalRoot;
+        std::array<std::vector<PersonalPadChoice>, vecPadCount> personal;
         std::array<PadBank, builtInKits> factory;
         PadBank linn, printed;
         bool linnReady = false, printReady = false, mainReady = false;
@@ -555,6 +565,10 @@ private:
     [[nodiscard]] const PadBank* kitAt (int index) const noexcept;
     std::shared_ptr<PadCatalogue> padCatalogue;
     std::array<std::shared_ptr<const ExternalSampleData>, vecPadCount> externalPadSamples {};
+    // Positive slots replace just one pad. The callback only acquires prepared audio.
+    std::array<std::atomic<std::shared_ptr<const ExternalSampleData>>, vecPadCount> personalSamples {};
+    std::array<int, vecPadCount> loadedPersonalSlots {};
+    std::mutex personalLoad;
     std::shared_ptr<const PianoSampleLibrary> pianoSampleLibrary;
     std::shared_ptr<const AcousticSampleLibrary> acousticSampleLibrary;
     int loadedAcousticSampleBank = -1;
@@ -824,6 +838,10 @@ private:
     void assignPianoSampleToVoice (VoiceState& voice, int midiNote, float velocity);
     void assignAcousticSampleToVoice (VoiceState& voice, int midiNote, float velocity);
     void loadExternalPadSample (int padIndex);
+    static juce::String personalPadId (int i) { return "VECPERSONAL_" + juce::String (i + 1); }
+    static void readPersonalCatalogue (PadCatalogue&);
+    void loadPersonalPadSample (int padIndex);
+    std::shared_ptr<const ExternalSampleData> cachedPadSound (const ExternalSampleEntry&);
     [[nodiscard]] std::shared_ptr<const ExternalSampleData> loadExternalSampleData (const juce::File& sourceFile,
                                                                                     const juce::String& displayName,
                                                                                     const juce::String& presetName);

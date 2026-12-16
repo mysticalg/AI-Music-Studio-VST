@@ -274,6 +274,155 @@ struct Dial final : Slider
 };
 
 
+// A single virtualised list covers the pad grid while digging through a pack.
+// The selected pad, tuning, envelope and level stay accessible underneath it.
+struct PadLibrary final : Component, private ListBoxModel
+{
+    PadLibrary (Processor& owner, Colour colour, std::function<void(int)> audition)
+        : processor (owner), accent (colour), onChoice (std::move (audition)),
+          kit ("Use kit sound", accent), done ("Done", accent), list ("Samples", this)
+    {
+        addAndMakeVisible (list);
+        addAndMakeVisible (search);
+        addAndMakeVisible (packs);
+        addAndMakeVisible (kit);
+        addAndMakeVisible (done);
+        list.setRowHeight (30);
+        list.setColour (ListBox::backgroundColourId, dark);
+        list.setMultipleSelectionEnabled (false);
+        search.setName ("Search samples");
+        search.setFont (type (16));
+        search.setTextToShowWhenEmpty ("Search by name or slot", muted);
+        search.onTextChange = [this] { filter(); };
+        search.onEscapeKey = [this] { setVisible (false); };
+        search.onReturnKey = [this]
+        {
+            if (! rows.empty()) list.selectRow (0);
+            list.grabKeyboardFocus();
+        };
+        packs.setName ("Sample pack");
+        packs.setScrollWheelEnabled (false);
+        packs.onChange = [this] { filter(); };
+        kit.setTooltip ("Restore only this pad from the current kit");
+        kit.onClick = [this] { choose (0); setVisible (false); };
+        done.onClick = [this] { setVisible (false); };
+    }
+    ~PadLibrary() override { list.setModel (nullptr); }
+
+    void open (int pad)
+    {
+        index = pad;
+        packs.clear (dontSendNotification);
+        StringArray groups;
+        for (const auto& entry : processor.personalPadChoices (index))
+            groups.addIfNotAlreadyThere (entry.group);
+        groups.sortNatural();
+        packs.addItem ("All packs", 1);
+        packs.addItemList (groups, 2);
+        packs.setSelectedId (1, dontSendNotification);
+        search.setText ({}, false);
+        filter();
+        setVisible (true);
+        toFront (false);
+        if (isShowing()) search.grabKeyboardFocus();
+    }
+    void filter()
+    {
+        const ScopedValueSetter<bool> block (updating, true);
+        const auto& choices = processor.personalPadChoices (index);
+        const auto state = processor.getExternalPadState (index);
+        const auto query = search.getText().trim();
+        const auto group = packs.getSelectedId() == 1 ? String() : packs.getText();
+        int active = -1;
+        rows.clear();
+        list.deselectAllRows();
+        for (int i = 0; i < (int) choices.size(); ++i)
+        {
+            const auto& item = choices[(size_t) i];
+            if (group.isNotEmpty() && item.group != group) continue;
+            if (query.isNotEmpty() && ! item.title.containsIgnoreCase (query)
+                && ! item.group.containsIgnoreCase (query) && String (i + 1) != query) continue;
+            if (state.personalSlot == i + 1) active = (int) rows.size();
+            rows.push_back (i + 1);
+        }
+        list.updateContent();
+        if (active >= 0) list.selectRow (active);
+        else list.setVerticalPosition (0.0);
+        kit.setEnabled (state.personalSlot != 0);
+        repaint();
+    }
+    void choose (int slot)
+    {
+        processor.selectPersonalPadSample (index, slot);
+        kit.setEnabled (slot != 0);
+        onChoice (index);
+    }
+    bool keyPressed (const KeyPress& key) override
+    {
+        if (key != KeyPress::escapeKey) return false;
+        setVisible (false);
+        return true;
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (14, 11);
+        auto bar = r.removeFromTop (35);
+        done.setBounds (bar.removeFromRight (79));
+        bar.removeFromRight (8);
+        kit.setBounds (bar.removeFromRight (132));
+        bar.removeFromRight (12);
+        packs.setBounds (bar.removeFromLeft (235));
+        bar.removeFromLeft (10);
+        search.setBounds (bar);
+        r.removeFromTop (10);
+        status = r.removeFromBottom (27);
+        list.setBounds (r);
+    }
+    void paint (Graphics& g) override
+    {
+        g.fillAll (canvas);
+        sheet (g, getLocalBounds(), panel, edge);
+        drawCaption (g, status, String (getNumRows()) + (getNumRows() == 1 ? " sound" : " sounds"),
+                     15, accent, Justification::centredLeft, true);
+        drawCaption (g, status, "Select to audition and assign     /     Double-click to close", 14, muted, Justification::centredRight);
+    }
+    void paintOverChildren (Graphics& g) override
+    {
+        if (rows.empty()) drawCaption (g, list.getBounds(), "No matching samples", 18, muted, Justification::centred);
+    }
+    int getNumRows() override { return (int) rows.size(); }
+    void paintListBoxItem (int row, Graphics& g, int width, int height, bool selected) override
+    {
+        if (! isPositiveAndBelow (row, getNumRows())) return;
+        const auto slot = rows[(size_t) row];
+        const auto& entry = processor.personalPadChoices (index)[(size_t) slot - 1];
+        g.fillAll (selected ? accent.withAlpha (.2f) : (row % 2 == 0 ? dark : panel));
+        if (selected) { g.setColour (accent); g.fillRect (0, 0, 3, height); }
+        auto r = Rect (0, 0, width, height).reduced (12, 0);
+        drawCaption (g, r.removeFromLeft (65), String (slot).paddedLeft ('0', 4), 14, selected ? accent : muted);
+        drawCaption (g, r.removeFromRight (225), entry.group, 14, muted, Justification::centredRight);
+        drawCaption (g, r, entry.title, 16, selected ? accent : ink, Justification::centredLeft, true);
+    }
+    void selectedRowsChanged (int row) override
+    {
+        if (! updating && isPositiveAndBelow (row, getNumRows())) choose (rows[(size_t) row]);
+    }
+    void listBoxItemDoubleClicked (int, const MouseEvent&) override { setVisible (false); }
+    void returnKeyPressed (int) override { setVisible (false); }
+
+    Processor& processor;
+    Colour accent;
+    std::function<void(int)> onChoice;
+    Key kit, done;
+    TextEditor search;
+    ComboBox packs;
+    std::vector<int> rows;
+    int index = 0;
+    bool updating = false;
+    Rect status;
+    ListBox list;
+};
+
 struct Control : Component
 {
     Control (Processor& p, Style& lf, const String& id, const String& title, int preview = -1)
@@ -590,7 +739,8 @@ public:
           next ("Next", lf.accent, Key::next), listen ("Audition", lf.accent, Key::listen),
           panic ("Stop", lf.accent, Key::stop), lower ("Octave down", lf.accent, Key::back),
           upper ("Octave up", lf.accent, Key::next), hold ("Hold",lf.accent,Key::bypass),
-          random ("Random",lf.accent), bypassAutomation ("Bypass automation",lf.accent,Key::bypass), tips (this, 550)
+          random ("Random",lf.accent), bypassAutomation ("Bypass automation",lf.accent,Key::bypass),
+          browse ("Browse", lf.accent), tips (this, 550)
     {
         if (name.isEmpty()) name = p.getName();
         setLookAndFeel (&lf);
@@ -639,6 +789,14 @@ public:
         if (vec)
         {
             buildPads();
+            library = std::make_unique<PadLibrary> (p, lf.accent, [this] (int i) { fire (i); });
+            addChildComponent (*library);
+            addAndMakeVisible (browse);
+            browse.onClick = [this]
+            {
+                if (library->isVisible()) library->setVisible (false);
+                else library->open (selectedPad);
+            };
             preset.setName ("Drum kit preset");
             preset.setTooltip ("Choose a kit. Live Room matches the strike to your velocity and alternates takes. Use the arrows to lock a take.");
             preset.setScrollWheelEnabled (false);
@@ -718,6 +876,7 @@ private:
         if (vec)
         {
             p.stepExternalPadSample (selectedPad, direction);
+            if (library && library->isVisible()) library->filter();
             updateSamples();
             fire (selectedPad);
             return;
@@ -1183,6 +1342,11 @@ private:
                 button.repaint();
             }
             if (i!=selectedPad) continue;
+            const auto count = (int) p.personalPadChoices (selectedPad).size();
+            browse.setEnabled (count > 0 || state.personalSlot != 0);
+            browse.setButtonText (count > 0 ? "Browse (" + String (count) + ")" : "Browse");
+            browse.setTooltip (count > 0 ? "Search your packs or restore this pad's kit sound"
+                                          : "No imported one-shots for this pad");
             prev.setEnabled (state.canStepLeft);
             next.setEnabled (state.canStepRight);
             if (sampleName!=state.sample || sampleBank!=state.preset)
@@ -1416,7 +1580,9 @@ private:
             auto nav=tools.reduced (17,12).removeFromBottom (36);
             prev.setBounds (nav.removeFromLeft (40)); nav.removeFromLeft (6);
             next.setBounds (nav.removeFromLeft (40));
+            browse.setBounds (nav.removeFromRight (144));
             area.removeFromBottom (10);
+            if (library) library->setBounds (area);
             for(int i=0;i<24;++i)
             {
                 auto r=cell (area,i%6,6,8);
@@ -1464,7 +1630,9 @@ private:
             mutagenConsole::panel (g,inspector);
             auto r=inspector.reduced(17,12);
             auto nav=r.removeFromBottom(36);nav.removeFromLeft(100);
-            drawCaption (g,nav,prev.isEnabled() || next.isEnabled() ? "Change sample" : "Single sample",15,muted);
+            nav.removeFromRight (148);
+            drawCaption (g,nav,p.getExternalPadState (selectedPad).personalSlot > 0 ? sampleBank
+                                : (prev.isEnabled() || next.isEnabled() ? "Change sample" : "Single sample"),15,muted);
             drawCaption (g,r.removeFromTop(26),pads[selectedPad]->title+"     "+pads[selectedPad]->note,16,lf.accent,Justification::centredLeft,true);
             drawCaption (g,r.translated(0,-4),sampleName,19,ink,Justification::centredLeft,true);
         }
@@ -1489,7 +1657,8 @@ private:
     Processor& p;
     String name,sampleBank,sampleName,displayedKit;
     Style lf;
-    Key prev,next,listen,panic,lower,upper,hold,random,bypassAutomation;
+    Key prev,next,listen,panic,lower,upper,hold,random,bypassAutomation,browse;
+    std::unique_ptr<PadLibrary> library;
     std::unique_ptr<State::ButtonAttachment> automationAttachment;
     ComboBox preset;
     std::unique_ptr<State::ComboBoxAttachment> presetAttachment;

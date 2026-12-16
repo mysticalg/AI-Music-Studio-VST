@@ -141,6 +141,15 @@ constexpr std::array<const char*, 23> vecPadNotes {
     "F#2", "G2",  "G#2", "A2",  "A#2"
 };
 
+// The original Main Library control names remain the parameter IDs shown to
+// hosts. Imported percussion has its own readable labels on the pad grid.
+constexpr std::array<const char*, 23> personalPadTitles {
+    "Kick A", "Kick B", "Snare A", "Snare B", "Clap A", "Clap B",
+    "Closed hat", "Open hat", "Ride", "Crash", "Reverse", "Percussion",
+    "Perc FX", "Toms / fills", "Toms / rim", "Tom A", "Tom B", "Tom C",
+    "Hand drum A", "Multi kick", "Shaker A", "Hand drum B", "Shaker B"
+};
+
 constexpr std::array<const char*, 23> vecPadSubfolderNames {
     "",
     "",
@@ -1790,6 +1799,26 @@ AdvancedVSTiAudioProcessor::ExternalPadState AdvancedVSTiAudioProcessor::getExte
     state.note = vecPadNotes[static_cast<size_t> (padIndex)];
     state.midiNote = vecPadMidiStart + padIndex;
 
+    state.personalSlot = paramIndex (apvts, personalPadId (padIndex).toRawUTF8());
+    if (state.personalSlot > 0)
+    {
+        state.title = personalPadTitles[(size_t) padIndex];
+        const auto& choices = personalPadChoices (padIndex);
+        if (state.personalSlot <= (int) choices.size())
+        {
+            const auto& choice = choices[(size_t) state.personalSlot - 1];
+            state.preset = choice.group;
+            state.sample = choice.title;
+            state.canStepLeft = state.personalSlot > 1;
+            state.canStepRight = state.personalSlot < (int) choices.size();
+            if (! personalSamples[(size_t) padIndex].load())
+                state.sample = "Unavailable / using kit";
+        }
+        else
+            state.sample = "Missing slot / using kit";
+        return state;
+    }
+
     const auto kit = currentKit();
     if (const auto* machine = kitAt (kit))
     {
@@ -1848,11 +1877,36 @@ AdvancedVSTiAudioProcessor::ExternalPadState AdvancedVSTiAudioProcessor::getExte
     return state;
 }
 
+const std::vector<AdvancedVSTiAudioProcessor::PersonalPadChoice>&
+AdvancedVSTiAudioProcessor::personalPadChoices (int padIndex) const
+{
+    static const std::vector<PersonalPadChoice> none;
+    if (! padCatalogue || ! juce::isPositiveAndBelow (padIndex, vecPadCount)) return none;
+    return padCatalogue->personal[(size_t) padIndex];
+}
+
+void AdvancedVSTiAudioProcessor::selectPersonalPadSample (int padIndex, int slot)
+{
+    if (! padCatalogue || ! juce::isPositiveAndBelow (padIndex, vecPadCount)
+        || slot < 0 || slot > (int) personalPadChoices (padIndex).size()) return;
+    setParameterActual (personalPadId (padIndex).toRawUTF8(), (float) slot);
+    // Editor actions also preview the sound immediately on the message thread.
+    loadPersonalPadSample (padIndex);
+}
+
 void AdvancedVSTiAudioProcessor::stepExternalPadSample (int padIndex, int delta)
 {
     if (! isVec1DrumPadFlavor() || ! padCatalogue
         || ! juce::isPositiveAndBelow (padIndex, static_cast<int> (padCatalogue->pads.size())) || delta == 0)
         return;
+
+    const auto slot = paramIndex (apvts, personalPadId (padIndex).toRawUTF8());
+    if (slot > 0)
+    {
+        const int last = (int) personalPadChoices (padIndex).size();
+        if (last > 0) selectPersonalPadSample (padIndex, juce::jlimit (1, last, slot + delta));
+        return;
+    }
 
     const auto kit = currentKit();
     if (const auto* machine = kitAt (kit))
@@ -2233,6 +2287,43 @@ void AdvancedVSTiAudioProcessor::loadFactoryKits (PadCatalogue& catalog)
    #endif
 }
 
+void AdvancedVSTiAudioProcessor::readPersonalCatalogue (PadCatalogue& catalogue)
+{
+    // Private samples are independent of the installer and the published kit banks.
+    // The index contains relative content IDs only, never an arbitrary file path.
+    const auto configured = juce::SystemStats::getEnvironmentVariable ("MUTAGEN_PAD_LIBRARY", {});
+    const auto local = juce::SystemStats::getEnvironmentVariable ("LOCALAPPDATA", {});
+    const auto appData = juce::File::isAbsolutePath (local) ? juce::File (local)
+        : juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory);
+    catalogue.personalRoot = juce::File::isAbsolutePath (configured) ? juce::File (configured)
+        : appData.getChildFile ("Mutagen Music Studio/Pad Library");
+    const auto index = catalogue.personalRoot.getChildFile ("index.tsv");
+    if (index.getSize() <= 0 || index.getSize() > 32 * 1024 * 1024) return;
+    // readNextLine reads a byte at a time. Read the bounded index in one
+    // operation rather than doing a filesystem call per character on Windows.
+    juce::MemoryBlock bytes;
+    if (! index.loadFileAsData (bytes)) return;
+    juce::MemoryInputStream input (bytes, false);
+    while (! input.isExhausted())
+    {
+        const auto line = input.readNextLine();
+        if (line.isEmpty()) continue;
+        const auto parts = juce::StringArray::fromTokens (line, "\t", "");
+        if (parts.size() != 5 || ! parts[0].containsOnly ("0123456789")
+            || ! parts[1].containsOnly ("0123456789") || parts[0].length() != 2 || parts[1].length() > 4
+            || parts[2].length() != 64 || ! parts[2].containsOnly ("0123456789abcdef")
+            || parts[3].isEmpty() || parts[4].isEmpty() || parts[3].length() > 120 || parts[4].length() > 120)
+            continue;
+        const int pad = parts[0].getIntValue() - vecPadMidiStart;
+        const int slot = parts[1].getIntValue();
+        if (! juce::isPositiveAndBelow (pad, vecPadCount) || slot <= 0 || slot >= maxVecPadSampleChoices) continue;
+        auto& choices = catalogue.personal[(size_t) pad];
+        // Refuse to renumber later slots if a line is missing or malformed.
+        if (slot == 1 + (int) choices.size())
+            choices.push_back ({ parts[3], parts[4], parts[2] });
+    }
+}
+
 void AdvancedVSTiAudioProcessor::initializeExternalPadLibrary()
 {
     if constexpr (buildFlavor() != InstrumentFlavor::vec1DrumPad)
@@ -2255,6 +2346,7 @@ void AdvancedVSTiAudioProcessor::initializeExternalPadLibrary()
     auto& externalPads = catalogue->pads;
     externalPads.reserve (vecPadCount);
     loadFactoryKits (*catalogue);
+    readPersonalCatalogue (*catalogue);
     const auto topLevelFolders = libraryRoot.isDirectory() ? findSortedChildDirectories (libraryRoot)
                                                            : std::vector<juce::File> {};
 
@@ -2370,7 +2462,10 @@ void AdvancedVSTiAudioProcessor::refreshExternalPadSamples()
         return;
 
     for (int padIndex = 0; padIndex < vecPadCount; ++padIndex)
+    {
         loadExternalPadSample (padIndex);
+        loadPersonalPadSample (padIndex);
+    }
 }
 
 std::shared_ptr<const AdvancedVSTiAudioProcessor::ExternalSampleData> AdvancedVSTiAudioProcessor::loadExternalSampleData (const juce::File& sourceFile,
@@ -2881,7 +2976,34 @@ void AdvancedVSTiAudioProcessor::loadExternalPadSample (int padIndex)
 
     // Called by setup and message-thread sample changes, never processBlock.
     // Track gains, envelopes and selection indices stay per processor.
-    const auto& selected = pad.samples[static_cast<size_t> (desiredIndex)];
+    auto sampleData = cachedPadSound (pad.samples[static_cast<size_t> (desiredIndex)]);
+    loadedExternalPadIndices[static_cast<size_t> (padIndex)] = sampleData ? desiredIndex : -1;
+    std::atomic_store (&externalPadSamples[static_cast<size_t> (padIndex)], std::move (sampleData));
+}
+
+void AdvancedVSTiAudioProcessor::loadPersonalPadSample (int padIndex)
+{
+    if (! padCatalogue || ! juce::isPositiveAndBelow (padIndex, vecPadCount)) return;
+    const std::lock_guard<std::mutex> guard (personalLoad);
+    const size_t i = (size_t) padIndex;
+    const int slot = paramIndex (apvts, personalPadId (padIndex).toRawUTF8());
+    if (slot == loadedPersonalSlots[i]) return;
+    const auto& choices = personalPadChoices (padIndex);
+    std::shared_ptr<const ExternalSampleData> audio;
+    if (slot > 0 && slot <= (int) choices.size())
+    {
+        const auto& choice = choices[(size_t) slot - 1];
+        const auto file = padCatalogue->personalRoot.getChildFile ("Audio").getChildFile (choice.digest + ".wav");
+        if (file.getSize() <= 12 * 1024 * 1024)
+            audio = cachedPadSound ({ file.getFullPathName(), choice.title, choice.group });
+    }
+    loadedPersonalSlots[i] = audio ? slot : 0;
+    personalSamples[i].store (std::move (audio));
+}
+
+std::shared_ptr<const AdvancedVSTiAudioProcessor::ExternalSampleData>
+AdvancedVSTiAudioProcessor::cachedPadSound (const ExternalSampleEntry& selected)
+{
     const auto sourceFile = juce::File::createFileWithoutCheckingPath (selected.filePath);
     const auto modified = sourceFile.getLastModificationTime();
     const auto bytes = sourceFile.getSize();
@@ -2901,15 +3023,7 @@ void AdvancedVSTiAudioProcessor::loadExternalPadSample (int padIndex)
             padCatalogue->sounds[selected.filePath] = { modified, bytes, sampleData };
         }
     }
-    if (sampleData == nullptr)
-    {
-        std::atomic_store (&externalPadSamples[static_cast<size_t> (padIndex)], std::shared_ptr<const ExternalSampleData> {});
-        loadedExternalPadIndices[static_cast<size_t> (padIndex)] = -1;
-        return;
-    }
-
-    std::atomic_store (&externalPadSamples[static_cast<size_t> (padIndex)], sampleData);
-    loadedExternalPadIndices[static_cast<size_t> (padIndex)] = desiredIndex;
+    return sampleData;
 }
 
 int AdvancedVSTiAudioProcessor::externalPadIndexForMidi (int midiNote) const noexcept
@@ -3832,7 +3946,8 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
             const auto index = static_cast<size_t> (externalPadIndex);
             const auto& controls = padControls[index];
             const auto selectedKit = currentKit();
-            const auto* machine = kitAt (selectedKit);
+            voice.externalSample = personalSamples[index].load();
+            const auto* machine = voice.externalSample ? nullptr : kitAt (selectedKit);
             if (machine != nullptr)
             {
                 const auto& variants = (*machine)[index];
@@ -3856,7 +3971,7 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
                     voice.externalSample = variants[(size_t) choice];
                 }
             }
-            else
+            else if (! voice.externalSample)
                 voice.externalSample = std::atomic_load (&externalPadSamples[index]);
 
             // Latch pitch and attack at the strike. No retuning a sounding
@@ -6833,6 +6948,7 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
                 restoreZero (linnVariantId (pad));
                 restoreZero (padTuningId (pad));
                 restoreZero (padAttackId (pad));
+                restoreZero (personalPadId (pad));
             }
         }
         apvts.replaceState (restoredState);
@@ -7820,6 +7936,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
         }
         params.push_back (std::make_unique<juce::AudioParameterBool> ("VECCONSOLE", "Linn Mix", false));
         params.push_back (std::make_unique<juce::AudioParameterBool> ("VECROOM", "Live Room", false));
+        // Appended after all existing IDs. Zero keeps the original pad on every kit.
+        for (int i = 0; i < vecPadCount; ++i)
+            params.push_back (std::make_unique<juce::AudioParameterInt> (personalPadId (i),
+                juce::String (vecPadTitles[(size_t) i]) + " Library", 0, maxVecPadSampleChoices - 1, 0));
     }
     if constexpr (buildFlavor() == InstrumentFlavor::sampler)
         params.push_back (std::make_unique<juce::AudioParameterChoice> ("SESSIONVOICE", "Session Voice",
@@ -9512,7 +9632,7 @@ void AdvancedVSTiAudioProcessor::parameterChanged (const juce::String& parameter
 
     if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
     {
-        if (parameterID.startsWith ("VECPADSELECT_"))
+        if (parameterID.startsWith ("VECPADSELECT_") || parameterID.startsWith ("VECPERSONAL_"))
         {
             pendingExternalPadReload.store (true);
             triggerAsyncUpdate();
