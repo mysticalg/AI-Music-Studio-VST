@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "ConsoleHardware.h"
+#include "FrameClock.h"
 
 namespace
 {
@@ -843,13 +844,13 @@ struct Pad final : Button
             drawCaption (g,b,note,12.5f,lit ? dark : accent,Justification::centred,true);
         }
     }
-    void pulse() { flash=3; repaint(); }
-    void tick() { if (flash>0 && --flash==0) repaint(); }
+    void pulse() { flash=Time::getMillisecondCounterHiRes()+125.; repaint(); }
+    void tick(double now) { if (flash>0 && now>=flash) {flash=0; repaint();} }
     String title,note,sample;
     Colour accent;
     bool large;
     float level = 0;
-    int flash = 0;
+    double flash = 0;
 };
 
 Colour accentFor (const String& name)
@@ -862,7 +863,7 @@ Colour accentFor (const String& name)
 }
 
 
-class AdvancedVSTiAudioProcessorEditor::Surface final : public Component, private Timer, private AsyncUpdater
+class AdvancedVSTiAudioProcessorEditor::Surface final : public Component, private AsyncUpdater
 {
 public:
     explicit Surface (Processor& owner)
@@ -983,13 +984,14 @@ public:
         pageIndex=0;
         showPage (0);
         p.editorMeterActive.store (true);
-        startTimerHz (24);
+        lastFrame=Time::getMillisecondCounterHiRes();
+        frames.start(*this,[this] { updateFrame(); });
     }
 
     ~Surface() override
     {
         cancelPendingUpdate();
-        stopTimer();
+        frames.stop();
         p.editorMeterActive.store (false);
         p.editorFeed.enabled.store(false,std::memory_order_relaxed);
         setLookAndFeel (nullptr);
@@ -1814,13 +1816,16 @@ private:
         if(keyboard)drawCaption (g,footer.withWidth(79).withHeight(34),"Octave "+String(octave-2),14,muted,Justification::centred,true);
     }
 
-    void timerCallback() override
+    void updateFrame()
     {
         if (!isShowing()) return;
+        const auto now=Time::getMillisecondCounterHiRes();
+        const auto release=std::exp(float((now-lastFrame)*(-.004763)));
+        lastFrame=now;
         bool changed=false;
         for(int ch=0;ch<2;++ch)
         {
-            const float nextPeak=jmax(level[ch]*.82f,p.editorPeaks[(size_t)ch].exchange(0.f));
+            const float nextPeak=jmax(level[ch]*release,p.editorPeaks[(size_t)ch].exchange(0.f));
             changed |= nextPeak!=level[ch];
             level[ch]=nextPeak<.001f ? 0.f : nextPeak;
         }
@@ -1833,8 +1838,8 @@ private:
                 if(group->display)group->display->refresh();
             }
         }
-        for(auto* button:pads)button->tick();
-        if(vec && (++frame%6)==0)updateSamples();
+        for(auto* button:pads)button->tick(now);
+        if(vec && now-lastSamples>=250.) {lastSamples=now; updateSamples();}
     }
 
     Processor& p;
@@ -1854,7 +1859,9 @@ private:
     TooltipWindow tips;
     Rect header,brand,patch,meter,footer,inspector;
     bool vec=false,drum=false,virus=false,pad=false,acid=false;
-    int selectedPad=0,pageIndex=0,octave=3,frame=0;
+    int selectedPad=0,pageIndex=0,octave=3;
+    double lastFrame=0,lastSamples=0;
+    mutagen::ui::FrameClock frames;
     float level[2]{};
 };
 

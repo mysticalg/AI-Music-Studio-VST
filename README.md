@@ -1,6 +1,8 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
-## Mutagen Studio 0.4.5
+## Mutagen Studio 0.4.6
+
+Meters, pads and synth displays follow the display refresh clock up to 60 updates per second. The editor uses a timer when the host cannot supply display events. Pad flashes and meter decay keep their original duration.
 
 ### Virus Synth programs and vocal controls
 
