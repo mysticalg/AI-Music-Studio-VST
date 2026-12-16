@@ -5,15 +5,49 @@ for the pad, narrow the list by pack or title and select a row to audition and
 assign it. Close the browser with **Done** or Escape. **Use kit sound** puts
 that pad back on the selected factory kit. The library is optional.
 
+## Try the four Orbit kicks
+
+The studio downloads include Clean glide, Short pulse, Dark matter and Hard
+edge under `examples/Orbit/Kicks`. Each is an original 24-bit electronic kick.
+The sounds are optional. They never replace a factory kit. Run the importer
+on `examples` in the instructions below, restart Mutagen and select **Orbit**
+in the browser on a kick pad. The [generator](../scripts/generate_orbit_kicks.py)
+can recreate the WAVs with NumPy and SciPy.
+
 ## Import from a Windows folder
 
 Use Python 3.12 or later. A typical first import from a folder of sample packs
-looks like this in PowerShell from the plug-in repository.
+looks like this in PowerShell from the installed program folder, the extracted
+portable folder or the plug-in repository.
 
 ```powershell
 $library = Join-Path $env:LOCALAPPDATA 'Mutagen Music Studio\Pad Library'
 python -B .\scripts\import_pad_library.py 'D:\My samples' --output $library
 ```
+
+To try Orbit, substitute `.\examples` for `D:\My samples`.
+
+## Import on macOS and Linux
+
+Use Python 3.12 or later. Run these commands in Terminal, replacing the
+example source folder with your own if desired. With the portable Linux
+build, set `studio` to the extracted Mutagen directory instead. The sample
+library stays in your home directory. If you set `MUTAGEN_PAD_LIBRARY`,
+also set it when launching the application.
+
+```sh
+case "$(uname -s)" in
+  Darwin)
+    studio="/Applications/Mutagen.app/Contents/Resources"
+    library="$HOME/Library/Mutagen Music Studio/Pad Library" ;;
+  Linux)
+    studio="/opt/mutagen"
+    library="${XDG_CONFIG_HOME:-$HOME/.config}/Mutagen Music Studio/Pad Library" ;;
+esac
+python3 -B "$studio/scripts/import_pad_library.py" "$studio/examples" --output "$library"
+```
+
+## Choosing packs
 
 Repeat `--pack 'Folder name'` to restrict the import to named subfolders
 directly under the source. The destination must be separate from the source.

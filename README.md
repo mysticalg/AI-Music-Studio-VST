@@ -1,19 +1,23 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
-## Sustained notes in Virus Synth
+## Mutagen Studio 0.4.5
+
+### Sustained notes in Virus Synth
 
 Enable **Full note** on the **Envelopes** page for pads and drones longer
 than the Note gate. Use Amp Sustain to set the held level. Note-off still
 starts the release. The switch defaults to off and leaves existing patches
 on their original timed gate.
 
-## Personal sounds for AI VEC1 Drum Pads
+### Personal sounds for AI VEC1 Drum Pads
 
 Open **Browse** on a pad, filter by pack or type part of a name, then
 select a hit to audition and assign it. **Use kit sound** returns just that
 pad to the current kit. Pitch, level and envelope controls work with either
 source. See [Personal pad library](docs/PersonalPads.md) to build or move
-a private collection.
+a private collection. Try the four original [Orbit kicks](examples/Orbit/Kicks)
+with the importer. Their [generator](scripts/generate_orbit_kicks.py) uses
+oscillators, a pitch sweep and a shaped amplitude envelope.
 
 ## Mutagen Studio 0.4.4
 
