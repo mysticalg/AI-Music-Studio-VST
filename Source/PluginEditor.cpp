@@ -158,13 +158,15 @@ struct Key final : Button
                 g.setColour (accent);
                 g.fillRect (area.removeFromBottom (3));
             }
-            auto tabArea=getLocalBounds().reduced(5,0);
-            const int w=jmin(tabArea.getWidth(),21+roundToInt(GlyphArrangement::getStringWidth(type(14.8f,true),getButtonText())));
+            auto tabArea=getLocalBounds().reduced(4,0);
+            const auto caption=getButtonText()=="Arpeggiator" && tabArea.getWidth()<98 ? String ("Arp") : getButtonText();
+            const auto icon=mutagenIcons::forCaption(getButtonText());
+            const int slot=icon==mutagenIcons::Symbol::none ? 0 : 18;
+            const int w=jmin(tabArea.getWidth(),slot+1+roundToInt(GlyphArrangement::getStringWidth(type(14.8f,true),caption)));
             tabArea=tabArea.withSizeKeepingCentre(w,tabArea.getHeight());
-            mutagenIcons::draw(g,mutagenIcons::forCaption(getButtonText()),tabArea.removeFromLeft(15).toFloat(),on ? accent:muted);
-            tabArea.removeFromLeft(5);
+            if (slot) mutagenIcons::draw(g,icon,tabArea.removeFromLeft(slot).withWidth(15).toFloat(),on ? accent:muted);
             g.setColour(on || hot ? ink:muted);g.setFont(type(14.8f,true));
-            g.drawFittedText(getButtonText(),tabArea,Justification::centred,1,.8f);
+            g.drawFittedText(caption,tabArea,Justification::centred,1,.76f);
             return;
         }
         const auto highlight = kind == stop ? Colour (0xffff968c) : accent;
@@ -516,22 +518,108 @@ struct Control : Component
     std::unique_ptr<State::ButtonAttachment> buttonAttachment;
 };
 
-struct Envelope : Component
+struct Envelope : Component, SettableTooltipClient
 {
-    Envelope (Processor& p, String prefix, Colour col) : accent (col)
+    Envelope (Processor& p, String prefix, Colour col)
+        : accent (col), meter(p.editorEnvelope[prefix=="AMP"?0u:1u])
     {
         int i = 0;
         for (auto id : { "ATTACK", "DECAY", "SUSTAIN", "RELEASE" })
+        {
+            controls[(size_t)i] = p.apvts.getParameter (prefix + id);
             params[(size_t)i++] = p.apvts.getRawParameterValue (prefix + id);
+        }
+        controls[4] = p.apvts.getParameter ("ENVCURVE");
         params[4] = p.apvts.getRawParameterValue ("ENVCURVE");
         params[5] = p.apvts.getRawParameterValue ("LOGENV");
+        setTooltip ("Drag attack, decay / sustain or release. Scroll for curve. Double-click to reset.");
+        setName (prefix+" envelope");
+        setComponentID ("mutagen.envelope."+prefix);
         refresh();
     }
+    ~Envelope() override { finish(); }
     void refresh()
     {
         std::array<float, 6> values {};
         for (size_t i = 0; i < values.size(); ++i) if (params[i]) values[i] = params[i]->load();
         if (values != envelope) { envelope = values; repaint(); }
+        const float target=meter.exchange(0.f,std::memory_order_relaxed);
+        const float value=jmax(live*.76f,target);
+        if (value!=live) {live=value<.001f?0.f:value;repaint();}
+    }
+    Rectangle<float> bounds() const {return getLocalBounds().reduced(14,13).toFloat();}
+    int findHandle(Point<float> at) const
+    {
+        int best=-1;
+        float distance=16.f;
+        for (int i=0;i<3;++i)
+        {
+            const float d=points[(size_t)i].getDistanceFrom(at);
+            if(d<distance) {best=i;distance=d;}
+        }
+        return best;
+    }
+    void mouseMove (const MouseEvent& e) override
+    {
+        hover=findHandle(e.position);
+        setMouseCursor(hover<0?MouseCursor::NormalCursor:MouseCursor::DraggingHandCursor);
+        repaint();
+    }
+    void mouseExit (const MouseEvent&) override {hover=-1;repaint();}
+    void finish()
+    {
+        for (auto* control:active) if (control)control->endChangeGesture();
+        active={};drag=-1;
+    }
+    void mouseDown(const MouseEvent& e) override
+    {
+        finish();
+        drag=findHandle(e.position);
+        if(drag<0)return;
+        start=points[(size_t)drag];
+        active[0]=controls[drag==2?3u:(size_t)drag];
+        if(drag==1)active[1]=controls[2];
+        for(auto* control:active) if(control)
+        {
+            control->beginChangeGesture();
+            if(e.getNumberOfClicks()>1)control->setValueNotifyingHost(control->getDefaultValue());
+        }
+        if(e.getNumberOfClicks()>1)finish();
+        refresh();
+    }
+    void mouseDrag(const MouseEvent& e) override
+    {
+        if(drag<0 || !active[0])return;
+        const auto r=bounds();
+        const auto pt=start+e.getOffsetFromDragStart().toFloat()*(e.mods.isShiftDown()?.15f:1.f);
+        const float x=jlimit(.001f,.999f,(pt.x-r.getX())/r.getWidth());
+        const auto a=std::sqrt(envelope[0]), d=std::sqrt(envelope[1]), rel=std::sqrt(envelope[3]);
+        const auto seconds=drag==0?x*(d+rel+.8f)/(1.f-x)
+                         :drag==1?jmax(0.f,x*(rel+.8f)/(1.f-x)-a)
+                         :(1.f-x)*(a+d+.8f)/x;
+        active[0]->setValueNotifyingHost(active[0]->convertTo0to1(jlimit(.001f,10.f,seconds*seconds)));
+        if(active[1])
+        {
+            const float value=jlimit(0.f,1.f,(r.getBottom()-pt.y)/r.getHeight());
+            float lo=0.f, hi=1.f;
+            for(int i=0; i<18; ++i)
+            {
+                const auto v=(lo+hi)*.5f;
+                if(MusicalContour::classic(v,envelope[4])<value)lo=v;else hi=v;
+            }
+            active[1]->setValueNotifyingHost(envelope[5]>=.5f || value<=0 || value>=1?value:(lo+hi)*.5f);
+        }
+        refresh();
+    }
+    void mouseUp(const MouseEvent&) override {finish();repaint();}
+    void mouseWheelMove(const MouseEvent& e,const MouseWheelDetails& w) override
+    {
+        if(auto* shape=controls[4])
+        {
+            shape->beginChangeGesture();
+            shape->setValueNotifyingHost(jlimit(0.f,1.f,shape->getValue()+w.deltaY*(e.mods.isShiftDown()?.04f:.25f)));
+            shape->endChangeGesture(); refresh();
+        }
     }
     void paint (Graphics& g) override
     {
@@ -545,7 +633,7 @@ struct Envelope : Component
         MusicalContour contour;
         contour.set (envelope[4]);
         const bool logMode = envelope[5] >= .5f;
-        const auto level = [=] (float x) { return logMode ? x : MusicalContour::classic (x, envelope[4]); };
+        const auto level = [this,logMode] (float x) { return logMode ? x : MusicalContour::classic (x, envelope[4]); };
         const float y = r.getBottom() - r.getHeight()*level (envelope[2]);
         const Point<float> peak (r.getX() + a*scale, r.getY()), sustain (peak.x+d*scale, y), end (r.getRight()-rel*scale, y);
         Path p;
@@ -565,15 +653,50 @@ struct Envelope : Component
         segment (end.x, r.getRight(), envelope[2], 0, false);
         g.setColour (accent);
         g.strokePath (p, PathStrokeType (1.8f));
-        for (auto point : {peak, sustain, end}) g.fillEllipse (point.x-2.5f,point.y-2.5f,5,5);
         p.closeSubPath();
         g.setGradientFill (ColourGradient (accent.withAlpha (.25f), 0, r.getY(), accent.withAlpha (.02f), 0, r.getBottom(), false));
         g.fillPath (p);
+        points={peak,sustain,end};
+        if(live>.001f)
+        {
+            const auto meterY=r.getBottom()-r.getHeight()*jlimit(0.f,1.f,live);
+            g.setColour(Colour(0xff71e7ca).withAlpha(.58f));
+            g.drawLine(r.getX(),meterY,r.getRight(),meterY,1.f);
+            g.fillRoundedRectangle(r.getRight()+3,meterY,3.f,r.getBottom()-meterY,1.5f);
+        }
+        for(int i=0;i<3;++i)
+        {
+            const auto centre=points[(size_t)i];
+            const float diameter=i==drag || i==hover?13.f:10.f;
+            const auto node=Rectangle<float>(diameter,diameter).withCentre(centre);
+            g.setColour(dark);g.fillEllipse(node.expanded(1.5f));
+            g.setColour(i==hover||i==drag?ink:accent);g.fillEllipse(node);
+            g.setColour(dark);g.fillEllipse(node.reduced(3));
+        }
+        const int focus=drag>=0?drag:hover;
+        if (focus>=0)
+        {
+            const String time=String(envelope[focus==2?3u:(size_t)focus]*1000.f,1)+" ms";
+            const String msg=focus==0?"Attack   "+time:focus==2?"Release   "+time:
+                  "Decay   "+time+"    Sustain   "+String(envelope[2]*100.f,1)+"%";
+            auto box=b.reduced(6,3).removeFromBottom(18);
+            g.setColour(dark.withAlpha(.91f));g.fillRoundedRectangle(box.toFloat(),3);
+            drawCaption(g,box,msg,12.5f,ink,Justification::centred,true);
+        }
     }
     Colour accent;
+    std::atomic<float>& meter;
+    std::array<RangedAudioParameter*,5> controls {};
+    std::array<RangedAudioParameter*,2> active {};
+    std::array<Point<float>,3> points {};
+    Point<float> start;
+    int hover=-1,drag=-1;
+    float live=0;
     std::array<std::atomic<float>*, 6> params {};
     std::array<float, 6> envelope {};
 };
+
+#include "SynthGraph.h"
 
 struct Group : Component
 {
@@ -591,10 +714,16 @@ struct Group : Component
         curve = std::make_unique<Envelope> (p, prefix, lf.accent);
         addAndMakeVisible (*curve);
     }
+    void addDisplay(bool vocal=false)
+    {
+        display=std::make_unique<SynthGraph>(p,lf.accent,vocal);
+        addAndMakeVisible(*display);
+    }
     void resized() override
     {
         auto r = getLocalBounds().reduced (9, 5);
         if (name.isNotEmpty()) r.removeFromTop (22);
+        if (display) display->setBounds(r);
         if (curve) curve->setBounds (r.removeFromRight (roundToInt (r.getWidth()*.34f)));
         float done = 0;
         for (int i=0; i<controls.size(); ++i)
@@ -628,6 +757,7 @@ struct Group : Component
     bool focusedOsc = false;
     OwnedArray<Control> controls;
     std::unique_ptr<Envelope> curve;
+    std::unique_ptr<SynthGraph> display;
     float total = 0;
     std::vector<float> weights;
 };
@@ -861,6 +991,7 @@ public:
         cancelPendingUpdate();
         stopTimer();
         p.editorMeterActive.store (false);
+        p.editorFeed.enabled.store(false,std::memory_order_relaxed);
         setLookAndFeel (nullptr);
     }
 
@@ -908,6 +1039,12 @@ private:
             if (drum) tabs[i]->setVisible (false);
         }
         if (virus) hold.setVisible (index==6);
+        bool active=false;
+        if(isPositiveAndBelow(index,pages.size()))
+            for(auto* group:pages[index]->groups)active|=group->display!=nullptr;
+        p.editorFeed.enabled.store(active,std::memory_order_relaxed);
+        auto& fifo=p.editorFeed.fifo;
+        fifo.finishedRead(fifo.getNumReady());
         resized();
         repaint();
     }
@@ -1004,6 +1141,8 @@ private:
         auto& echo=fx.group ("Delay",3);
         echo.add ("DELAYSEND","Send");echo.add ("DELAYTIME","Time");echo.add ("DELAYFEEDBACK","Feedback");
         fx.group ("Reverb").add ("REVERBMIX","Mix");
+        fx.row(1);
+        fx.group("").addDisplay();
 
         auto& movement=page ("Motion");
         movement.row (1);
@@ -1490,6 +1629,8 @@ private:
             auto& eq=fx.group (String(band)+" EQ");
             eq.add (id+"FREQ","Frequency");eq.add (id+"GAIN","Gain");eq.add (id+"Q","Q");
         }
+        fx.row(1);
+        fx.group("").addDisplay();
         auto& arp=page("Arpeggiator");
         arp.row (1);
         auto& sequence=arp.group ("Pattern");
@@ -1523,12 +1664,13 @@ private:
         v1.add ("VXG3", "F3 dB");
         v1.add ("VXF4", "F4 Hz");
         v1.add ("VXG4", "F4 dB");
-        vox.row (1); auto& v2 = vox.group ("Notch and presence EQ");
+        vox.row (1); auto& v2 = vox.group ("Notch and presence EQ",5);
         v2.add ("VXNF", "Notch Hz");
         v2.add ("VXNQ", "Notch Q");
         v2.add ("VXND", "Depth");
         v2.add ("VXPF", "Air Hz");
         v2.add ("VXPG", "Air dB");
+        vox.group("",7).addDisplay(true);
         vox.row (1); auto& v3 = vox.group ("Syllable envelope");
         v3.add ("VXT", "Time ms");
         v3.add ("VXSHAPE", "Shape", 1.35f);
@@ -1683,6 +1825,14 @@ private:
             level[ch]=nextPeak<.001f ? 0.f : nextPeak;
         }
         if(changed)repaint(meter);
+        if(isPositiveAndBelow(pageIndex,pages.size()))
+        {
+            for(auto* group:pages[pageIndex]->groups)
+            {
+                if(group->curve)group->curve->refresh();
+                if(group->display)group->display->refresh();
+            }
+        }
         for(auto* button:pads)button->tick();
         if(vec && (++frame%6)==0)updateSamples();
     }

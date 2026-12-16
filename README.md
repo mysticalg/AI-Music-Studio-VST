@@ -18,6 +18,19 @@ on a bright saw, then adjust Motion and Accent to shape each attack. Breath,
 Grit, the notch and presence controls work in both modes. The stage is off
 in earlier projects.
 
+### Edit from the displays
+
+The amp and filter envelopes show a moving level while notes play. Drag the
+left dot for attack, the middle dot for decay and sustain, or the right dot
+for release. The mouse wheel changes the contour. Hold Shift to make smaller
+changes. Double-click a point to reset its controls.
+
+On **Effects**, drag the insert, echo and room points to adjust their knobs.
+In Virus Synth, switch to **EQ** to see the live output spectrum. Drag low,
+mid and high bands by frequency and gain, and scroll over a band to adjust Q.
+In Manual mode on **Vocal**, drag F1 through F4 to move the formants and
+scroll to adjust focus. The display uses the stereo output of the instrument.
+
 ### Sustained notes in Virus Synth
 
 Enable **Full note** on the **Envelopes** page for pads and drones longer

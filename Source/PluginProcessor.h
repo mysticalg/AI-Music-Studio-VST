@@ -103,6 +103,24 @@ public:
     // Only the editor consumes these approximate per-channel peaks.
     std::atomic<bool> editorMeterActive { false };
     std::array<std::atomic<float>, 2> editorPeaks {};
+    std::array<std::atomic<float>, 2> editorEnvelope {};
+    struct EditorFeed
+    {
+        std::atomic<bool> enabled {false};
+        std::atomic<int> rate {44100};
+        juce::AbstractFifo fifo {4097};
+        std::array<std::array<float,2>,4097> data {};
+        void push (const juce::AudioBuffer<float>& buffer,int sampleRate) noexcept
+        {
+            if (!enabled.load (std::memory_order_relaxed) || buffer.getNumChannels()<2) return;
+            rate.store (sampleRate,std::memory_order_relaxed);
+            const auto* left=buffer.getReadPointer(0);
+            const auto* right=buffer.getReadPointer(1);
+            int j=0;
+            auto range=fifo.write (juce::jmin (4096,buffer.getNumSamples()));
+            range.forEach ([&](int index) { data[(size_t)index]={left[j],right[j]}; ++j; });
+        }
+    } editorFeed;
     juce::AudioProcessorValueTreeState apvts;
 
 private:

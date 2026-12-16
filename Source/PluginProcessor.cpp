@@ -6309,6 +6309,7 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     leftFilter2.setType (tptType (mode2));
     leftFilter2Cascade.setType (tptType (mode2));
 
+    float lastAmpLevel=0.f, lastFilterLevel=0.f;
     if (arpWasEnabled && ! renderParams.arpEnabled)
     {
         releaseArpVoices (false);
@@ -6403,6 +6404,8 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
         const auto activeVoicesThisSample = juce::jmax (1, sampleModSums.activeVoices);
         currentFilterEnvPeak = sampleModSums.filterEnvPeak;
+        lastAmpLevel = sampleModSums.ampEnvPeak;
+        lastFilterLevel = sampleModSums.filterEnvPeak;
 
         const auto resonanceMod = sampleModSums.resonance / static_cast<float> (activeVoicesThisSample);
         const auto dynamicResonance = juce::jlimit (0.1f, 12.0f, renderParams.resonance + resonanceMod);
@@ -6589,6 +6592,10 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     }
     // Metering must never wait on a painter or wake the message thread.
     if (editorMeterActive.load (std::memory_order_relaxed))
+    {
+        editorEnvelope[0].store (lastAmpLevel,std::memory_order_relaxed);
+        editorEnvelope[1].store (lastFilterLevel,std::memory_order_relaxed);
+        editorFeed.push (buffer,juce::roundToInt (currentSampleRate));
         for (int ch = 0; ch < juce::jmin (2, buffer.getNumChannels()); ++ch)
         {
             auto& peak = editorPeaks[static_cast<size_t> (ch)];
@@ -6596,6 +6603,7 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             if (value > peak.load (std::memory_order_relaxed))
                 peak.store (value, std::memory_order_relaxed);
         }
+    }
 
 }
 
