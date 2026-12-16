@@ -348,6 +348,7 @@ private:
         float syncAmount = 0.0f;
         float gateLength = 8.0f;
         bool fullNote = false;
+        std::array<float, 25> vx {};
         float osc1Semitone = 0.0f;
         float osc1Detune = 0.0f;
         float osc1PulseWidth = 0.5f;
@@ -506,6 +507,87 @@ private:
     std::atomic<float>* sessionVoice = nullptr;
     std::array<unsigned, 128> sessionTurns {};
    #endif
+    // Four parallel constant-peak resonators, a notch and a presence bell.
+    // This stage precedes stereo panning. Its state is local to each synth.
+    struct VocalTract
+    {
+        struct Resonator
+        {
+            float s1=0, s2=0, a=0, b=0, c=0, k=1;
+            void tune (float hz, float q, float fs)
+            {
+                const auto g=std::tan (juce::MathConstants<float>::pi * juce::jlimit (35.0f, fs*.445f, hz) / fs);
+                k=1.0f/q; a=1.0f/(1.0f+g*(g+k)); b=g*a; c=g*b;
+            }
+            float band (float x)
+            {
+                const float v=x-s2, hp1=a*s1+b*v, lp=s2+b*s1+c*v;
+                s1=2*hp1-s1; s2=2*lp-s2;
+                return hp1*k;
+            }
+        };
+        Resonator bands[6];
+        unsigned seed=17367;
+        float gain[4]={}, sm[25]={}, wet=0, level=1, bell=0, depth=0;
+        int count=0;
+        bool warm=false;
+        float process (float x, const std::array<float,25>& p, float age, float fs)
+        {
+            if (p[0]<.5f && wet<=0)
+            {
+                if (warm) *this=VocalTract{};
+                return x;
+            }
+            const float target=p[0]>.5f ? .01f*p[1] : 0.0f;
+            wet+=juce::jlimit (-400.0f/fs,400.0f/fs,target-wet);
+            if (--count<=0)
+            {
+                count=8;
+                const float speed=warm ? 1-std::exp (-8.0f/(.002f*fs)) : 1.0f;
+                for (int i=0;i<25;++i) sm[i]+=(p[(size_t)i]-sm[i])*speed;
+                warm=true;
+                const float t=juce::jlimit (0.0f,1.0f,age*1000.0f/sm[21]);
+                float env=0;
+                switch (juce::roundToInt (p[22]))
+                {
+                    case 0: env=(1-t)*(1-t)*(1-t); break;
+                    case 1: env=1-t*t*(3-2*t); break;
+                    case 2: env=t*t*(3-2*t); break;
+                    case 3: env=4*t*(1-t); break;
+                    case 4: { const float m=std::sin (2*juce::MathConstants<float>::pi*t); env=m*m; break; }
+                }
+                const float motion=.01f*sm[23]*env;
+                constexpr float vowels[5][4]={{800,1170,2530,3530},{530,1840,2480,3470},{285,2250,3030,3760},{520,830,2410,3390},{330,720,2190,3210}};
+                const float idx=juce::jlimit (0.0f,4.0f,sm[3]+4*motion);
+                const int i=juce::jmin (3,static_cast<int>(idx));
+                const float ratio=std::exp2 (sm[4]/12.0f + (p[2]>.5f ? motion : 0.0f));
+                for (int j=0;j<4;++j)
+                {
+                    const auto hz=p[2]>.5f ? sm[8+2*j] : juce::jmap (idx-i,vowels[i][j],vowels[i+1][j]);
+                    bands[j].tune (hz*ratio,sm[5],fs);
+                    gain[j]=juce::Decibels::decibelsToGain (sm[9+2*j]);
+                }
+                bands[4].tune (sm[16],sm[17],fs);
+                bands[5].tune (sm[19],.93f,fs);
+                bell=juce::Decibels::decibelsToGain (sm[20])-1;
+                depth=sm[18]*.01f;
+                level=juce::Decibels::decibelsToGain (env*sm[24]);
+            }
+            seed=1664525u*seed+1013904223u;
+            const float noise=static_cast<float> (seed>>8)*(1.0f/8388608.0f)-1;
+            const float source=x*(1+noise*sm[6]*.024f);
+            float y=0;
+            for (int j=0;j<4;++j) y+=bands[j].band (source)*gain[j];
+            y-=bands[4].band(y)*depth;
+            y+=bands[5].band(y)*bell;
+            const float d=.01f*sm[7];
+            y*=level*1.38f;
+            if (d>0) y+=d*(std::tanh (y*(1+5*d))*.78f-y);
+            return x+(y-x)*wet;
+        }
+    } tract;
+
+
     RenderParameters renderParams;
     float padOutputGain = -1.0f, bypassBlend = -1.0f;
 

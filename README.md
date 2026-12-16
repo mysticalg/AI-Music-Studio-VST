@@ -2,6 +2,22 @@
 
 ## Mutagen Studio 0.4.5
 
+### Virus Synth programs and vocal controls
+
+The factory bank now has 77 programs. The first 20 keep their positions.
+The additional sounds include 15 leads, basses, hits and sweeps from the
+Firestarter session, 40 programs from Flying Into a Star and Dancing Galaxy,
+then Firestarter Voice and Firestarter Shout. The bank contains panel settings
+only. Song automation and external inserts remain part of each project.
+If you have imported MIDI programs, those keep their place before the new bank.
+
+On the **Vocal** page, turn on **Enabled** and raise **Mix** to hear the
+formant filter. **Vowels** moves between A, E, I, O and U. **Manual** gives
+each of the four formants a frequency and level. Try a short Syllable envelope
+on a bright saw, then adjust Motion and Accent to shape each attack. Breath,
+Grit, the notch and presence controls work in both modes. The stage is off
+in earlier projects.
+
 ### Sustained notes in Virus Synth
 
 Enable **Full note** on the **Envelopes** page for pads and drones longer

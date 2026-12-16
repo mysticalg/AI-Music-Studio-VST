@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "StudioVirusBank.h"
 
 #if AIMS_INSTRUMENT_FLAVOR == 10
  #include "MutagenMachines.h"
@@ -2055,6 +2056,7 @@ void AdvancedVSTiAudioProcessor::releaseResources()
 
 void AdvancedVSTiAudioProcessor::reset()
 {
+    tract = {};
     roomStrikes = {};
    #if AIMS_INSTRUMENT_FLAVOR == 7
     sessionTurns = {};
@@ -2195,6 +2197,9 @@ juce::StringArray AdvancedVSTiAudioProcessor::presetChoicesForFlavor()
     auto names = builtInAdvancedVirusPresetChoices();
     for (const auto& imported : importedVirusPresets())
         names.add (imported.name);
+    // Keep indices of the existing factory and imported programs.
+    for (const auto* patch : studioVirus::names)
+        names.add (patch);
     return names;
 }
 
@@ -5975,7 +5980,34 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
     }
     renderParams.gateLength = paramValue (apvts, "OSCGATE");
     if constexpr (buildFlavor() == InstrumentFlavor::advanced)
+    {
         renderParams.fullNote = paramValue (apvts, "OSCFULLNOTE") >= 0.5f;
+        renderParams.vx[0] = paramValue (apvts, "VXON");
+        renderParams.vx[1] = paramValue (apvts, "VXMIX");
+        renderParams.vx[2] = paramValue (apvts, "VXMODE");
+        renderParams.vx[3] = paramValue (apvts, "VXVOWEL");
+        renderParams.vx[4] = paramValue (apvts, "VXSHIFT");
+        renderParams.vx[5] = paramValue (apvts, "VXQ");
+        renderParams.vx[6] = paramValue (apvts, "VXAIR");
+        renderParams.vx[7] = paramValue (apvts, "VXGRIT");
+        renderParams.vx[8] = paramValue (apvts, "VXF1");
+        renderParams.vx[9] = paramValue (apvts, "VXG1");
+        renderParams.vx[10] = paramValue (apvts, "VXF2");
+        renderParams.vx[11] = paramValue (apvts, "VXG2");
+        renderParams.vx[12] = paramValue (apvts, "VXF3");
+        renderParams.vx[13] = paramValue (apvts, "VXG3");
+        renderParams.vx[14] = paramValue (apvts, "VXF4");
+        renderParams.vx[15] = paramValue (apvts, "VXG4");
+        renderParams.vx[16] = paramValue (apvts, "VXNF");
+        renderParams.vx[17] = paramValue (apvts, "VXNQ");
+        renderParams.vx[18] = paramValue (apvts, "VXND");
+        renderParams.vx[19] = paramValue (apvts, "VXPF");
+        renderParams.vx[20] = paramValue (apvts, "VXPG");
+        renderParams.vx[21] = paramValue (apvts, "VXT");
+        renderParams.vx[22] = paramValue (apvts, "VXSHAPE");
+        renderParams.vx[23] = paramValue (apvts, "VXMOD");
+        renderParams.vx[24] = paramValue (apvts, "VXPUSH");
+    }
     renderParams.osc1Semitone = 0.0f;
     renderParams.osc1Detune = 0.0f;
     renderParams.osc1PulseWidth = 0.5f;
@@ -6352,12 +6384,14 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             depthNow = expressionVibrato.getNextValue();
         }
         SampleModulationSums sampleModSums;
+        float youngest = 1000.0f;
         float sum = 0.0f;
         const auto voiceLimit = activeVoiceLimit();
         for (int voiceIndex = 0; voiceIndex < voiceLimit; ++voiceIndex)
         {
             auto& voice = voices[(size_t) voiceIndex];
             if (!voice.active) continue;
+            if constexpr (buildFlavor() == InstrumentFlavor::advanced) youngest = juce::jmin (youngest, voice.noteAge);
             auto value = renderVoiceSample (voice, sampleModSums);
             if (voice.stopFade > 0)
             {
@@ -6469,6 +6503,9 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 mixedR += (sum - mixedR) * bypassBlend;
             }
         }
+
+        if constexpr (buildFlavor() == InstrumentFlavor::advanced)
+            mixedL = mixedR = tract.process (mixedL, renderParams.vx, youngest, static_cast<float> (currentSampleRate));
 
         const auto panorama = juce::jlimit (-1.0f,
                                             1.0f,
@@ -6910,7 +6947,8 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
         for (const auto* id : { "AUTOMATIONBYPASS", "FILTERBYPASS", "PADGAIN", "PADMOTION", "PADBODY", "PADAIR",
                                 "LOGENV", "OSCTONE", "GLIDEMODE", "MONOENABLE", "PORTAMENTO", "BENDRANGE", "PITCHOFFSET",
                                 "VIBRATE", "VIBDEPTH", "VIBDELAY", "VIBFADE", "WHEELDEPTH", "STACKVOICES", "STACKPHASE",
-                                "SESSIONVOICE", "OSCFULLNOTE" })
+                                "SESSIONVOICE", "OSCFULLNOTE",
+                                "VXON", "VXMIX", "VXMODE", "VXVOWEL", "VXSHIFT", "VXQ", "VXAIR", "VXGRIT", "VXF1", "VXG1", "VXF2", "VXG2", "VXF3", "VXG3", "VXF4", "VXG4", "VXNF", "VXNQ", "VXND", "VXPF", "VXPG", "VXT", "VXSHAPE", "VXMOD", "VXPUSH" })
             if (auto* param = apvts.getParameter (id))
                 if (! restoredState.getChildWithProperty ("id", id).isValid())
                 {
@@ -7951,7 +7989,34 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
     // Preserve every existing VST parameter index. When enabled the amplitude
     // envelope follows MIDI note-off, including its normal release stage.
     if constexpr (buildFlavor() == InstrumentFlavor::advanced)
+    {
         params.push_back (std::make_unique<juce::AudioParameterBool> ("OSCFULLNOTE", "Osc Full Note", false));
+        params.push_back (std::make_unique<juce::AudioParameterBool> ("VXON", "Vocal Enabled", false));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXMIX", "Vocal Mix", 0.0f, 100.0f, 100.0f));
+        params.push_back (std::make_unique<juce::AudioParameterChoice> ("VXMODE", "Vocal Mode", juce::StringArray { "Vowels", "Manual" }, 0));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXVOWEL", "Vocal Vowel", 0.0f, 4.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXSHIFT", "Vocal Shift", -12.0f, 12.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXQ", "Vocal Focus", 0.6f, 16.0f, 5.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXAIR", "Vocal Breath", 0.0f, 100.0f, 3.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXGRIT", "Vocal Grit", 0.0f, 100.0f, 5.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXF1", "Vocal F1", 100.0f, 1650.0f, 800.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXG1", "Vocal Gain 1", -36.0f, 18.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXF2", "Vocal F2", 300.0f, 2800.0f, 1170.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXG2", "Vocal Gain 2", -36.0f, 18.0f, -2.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXF3", "Vocal F3", 550.0f, 4800.0f, 2530.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXG3", "Vocal Gain 3", -36.0f, 18.0f, -5.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXF4", "Vocal F4", 850.0f, 8200.0f, 3530.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXG4", "Vocal Gain 4", -36.0f, 18.0f, -9.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXNF", "Vocal Notch", 110.0f, 8200.0f, 1350.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXNQ", "Vocal Notch Q", 0.4f, 14.0f, 3.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXND", "Vocal Notch Depth", 0.0f, 100.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXPF", "Vocal Presence", 300.0f, 10500.0f, 3300.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXPG", "Vocal Presence Gain", -15.0f, 15.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXT", "Vocal Time", 5.0f, 1100.0f, 155.0f));
+        params.push_back (std::make_unique<juce::AudioParameterChoice> ("VXSHAPE", "Vocal Shape", juce::StringArray { "Pluck", "Glide", "Swell", "Pulse", "Double" }, 0));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXMOD", "Vocal Motion", -100.0f, 100.0f, 0.0f));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("VXPUSH", "Vocal Accent", -18.0f, 12.0f, 0.0f));
+    }
     return { params.begin(), params.end() };
 }
 
@@ -7978,6 +8043,14 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
             if (identified->paramID != "PRESET" && identified->paramID != "AUTOMATIONBYPASS" && param->getValue() != param->getDefaultValue())
                 param->setValueNotifyingHost (param->getDefaultValue());
     currentProgramIndex = juce::jlimit (0, juce::jmax (0, getNumPrograms() - 1), presetIndex);
+    int studioProgram = -1;
+    if constexpr (buildFlavor() == InstrumentFlavor::advanced)
+    {
+        studioProgram = presetIndex - (getNumPrograms() - studioVirus::count);
+        // The Astral sessions use Init Saw as their starting point.
+        if (studioVirus::isAstral (studioProgram))
+            presetIndex = 0;
+    }
 
     setParameterActual ("LFO1PITCH", 0.0f);
     setParameterActual ("LFO2FILTER", 0.0f);
@@ -9436,6 +9509,9 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
 
         remapLegacyFxType();
         syncLegacyLfoRouting();
+        // The Firestarter voices derive the oscillator switches from their levels.
+        if (juce::isPositiveAndBelow (studioProgram, studioVirus::count) && ! studioVirus::isAstral (studioProgram))
+            studioVirus::apply (*this, studioProgram);
     }
     else if constexpr (buildFlavor() == InstrumentFlavor::drumMachine)
     {
@@ -9614,6 +9690,9 @@ void AdvancedVSTiAudioProcessor::applyPresetByIndex (int presetIndex)
         setParameterActual ("RINGMODENABLE", paramValue (apvts, "RINGMOD") > 0.0001f ? 1.0f : 0.0f);
         setParameterActual ("FMENABLE", paramValue (apvts, "FMAMOUNT") > 0.0001f ? 1.0f : 0.0f);
         setParameterActual ("SYNCENABLE", paramValue (apvts, "SYNC") > 0.0001f ? 1.0f : 0.0f);
+        // These patches have explicit enable switches, applied after the defaults.
+        if (studioVirus::isAstral (studioProgram))
+            studioVirus::apply (*this, studioProgram);
     }
 
     parameterEpoch.fetch_add (1);
