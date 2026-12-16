@@ -567,7 +567,9 @@ private:
     std::shared_ptr<PadCatalogue> padCatalogue;
     std::array<std::shared_ptr<const ExternalSampleData>, vecPadCount> externalPadSamples {};
     // Positive slots replace just one pad. The callback only acquires prepared audio.
-    std::array<std::atomic<std::shared_ptr<const ExternalSampleData>>, vecPadCount> personalSamples {};
+    // Use the shared_ptr atomic functions, as for externalPadSamples. Some
+    // Apple libc++ versions lack the C++20 atomic<shared_ptr<T>> specialization.
+    std::array<std::shared_ptr<const ExternalSampleData>, vecPadCount> personalSamples {};
     std::array<int, vecPadCount> loadedPersonalSlots {};
     std::mutex personalLoad;
     std::shared_ptr<const PianoSampleLibrary> pianoSampleLibrary;

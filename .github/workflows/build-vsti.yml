@@ -30,7 +30,7 @@ jobs:
       - name: Clone JUCE
         shell: bash
         run: |
-          git clone --depth 1 https://github.com/juce-framework/JUCE.git JUCE
+          git clone --branch 8.0.15 --depth 1 https://github.com/juce-framework/JUCE.git JUCE
 
       - name: Configure CMake
         shell: bash
@@ -40,7 +40,7 @@ jobs:
       - name: Build Release
         shell: bash
         run: |
-          cmake --build build --config Release
+          cmake --build build --config Release --parallel 2
 
       - name: Package plugin artifacts
         shell: pwsh
@@ -84,7 +84,7 @@ jobs:
 
       - name: Clone JUCE
         run: |
-          git clone --depth 1 https://github.com/juce-framework/JUCE.git JUCE
+          git clone --branch 8.0.15 --depth 1 https://github.com/juce-framework/JUCE.git JUCE
 
       - name: Configure CMake
         run: |
@@ -92,7 +92,7 @@ jobs:
 
       - name: Build Release
         run: |
-          cmake --build build-macos --config Release
+          cmake --build build-macos --config Release --parallel 3
 
       - name: Package plugin artifacts
         run: |

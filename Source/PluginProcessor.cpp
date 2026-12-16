@@ -1811,7 +1811,7 @@ AdvancedVSTiAudioProcessor::ExternalPadState AdvancedVSTiAudioProcessor::getExte
             state.sample = choice.title;
             state.canStepLeft = state.personalSlot > 1;
             state.canStepRight = state.personalSlot < (int) choices.size();
-            if (! personalSamples[(size_t) padIndex].load())
+            if (! std::atomic_load (&personalSamples[(size_t) padIndex]))
                 state.sample = "Unavailable / using kit";
         }
         else
@@ -2998,7 +2998,7 @@ void AdvancedVSTiAudioProcessor::loadPersonalPadSample (int padIndex)
             audio = cachedPadSound ({ file.getFullPathName(), choice.title, choice.group });
     }
     loadedPersonalSlots[i] = audio ? slot : 0;
-    personalSamples[i].store (std::move (audio));
+    std::atomic_store (&personalSamples[i], std::move (audio));
 }
 
 std::shared_ptr<const AdvancedVSTiAudioProcessor::ExternalSampleData>
@@ -3946,7 +3946,7 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
             const auto index = static_cast<size_t> (externalPadIndex);
             const auto& controls = padControls[index];
             const auto selectedKit = currentKit();
-            voice.externalSample = personalSamples[index].load();
+            voice.externalSample = std::atomic_load (&personalSamples[index]);
             const auto* machine = voice.externalSample ? nullptr : kitAt (selectedKit);
             if (machine != nullptr)
             {
