@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 #include "ConsoleHardware.h"
 #include "FrameClock.h"
+#include "ToneFiles.h"
 
 namespace
 {
@@ -723,7 +724,11 @@ struct Group : Component
     void resized() override
     {
         auto r = getLocalBounds().reduced (9, 5);
-        if (name.isNotEmpty()) r.removeFromTop (22);
+        if (name.isNotEmpty())
+        {
+            auto top = r.removeFromTop (22);
+            if (action) action->setBounds (top.removeFromRight (178).reduced (0, 1));
+        }
         if (display) display->setBounds(r);
         if (curve) curve->setBounds (r.removeFromRight (roundToInt (r.getWidth()*.34f)));
         float done = 0;
@@ -756,6 +761,7 @@ struct Group : Component
     Style& lf;
     String name;
     bool focusedOsc = false;
+    std::unique_ptr<TextButton> action;
     OwnedArray<Control> controls;
     std::unique_ptr<Envelope> curve;
     std::unique_ptr<SynthGraph> display;
@@ -873,7 +879,7 @@ public:
           panic ("Stop", lf.accent, Key::stop), lower ("Octave down", lf.accent, Key::back),
           upper ("Octave up", lf.accent, Key::next), hold ("Hold",lf.accent,Key::bypass),
           random ("Random",lf.accent), bypassAutomation ("Bypass automation",lf.accent,Key::bypass),
-          browse ("Browse", lf.accent), tips (this, 550)
+          browse ("Browse", lf.accent), kickPage ("Kick synth", lf.accent), tips (this, 550)
     {
         if (name.isEmpty()) name = p.getName();
         setLookAndFeel (&lf);
@@ -931,7 +937,7 @@ public:
                 else library->open (selectedPad);
             };
             preset.setName ("Drum kit preset");
-            preset.setTooltip ("Choose a kit. Live Room matches the strike to your velocity and alternates takes. Use the arrows to lock a take.");
+            preset.setTooltip ("Live Room and Concert Percussion respond to velocity and alternate takes. Use the arrows to lock a take.");
             preset.setScrollWheelEnabled (false);
             auto kits = p.drumKitNames();
             if (! p.hasLinnKit()) kits.set (kits.size() - 1, "Local / use Studio");
@@ -941,6 +947,7 @@ public:
             if (p.hasLocalMix()) preset.addItem ("Linn Mix / Local", 13);
             else { preset.addItem ("Local / use Linn Mix", 13); preset.setItemEnabled (13, false); }
             preset.addItem ("Live Room", 14);
+            preset.addItem ("Concert Percussion", 15);
             preset.addSeparator();
             preset.addItemList (kits, 1);
             preset.setItemEnabled (1, p.hasMainKit());
@@ -956,6 +963,7 @@ public:
             kitWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECKIT"), update);
             mixWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECCONSOLE"), update);
             roomWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECROOM"), update);
+            concertWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECCONCERT"), update);
         }
         else if (drum) buildMachine();
         else
@@ -980,6 +988,7 @@ public:
             if (virus) buildVirus();
             else buildVoice();
             buildPitch();
+            buildMatch();
         }
         pageIndex=0;
         showPage (0);
@@ -1066,6 +1075,90 @@ private:
         g.graph (family);
     }
 
+
+    void showFingerprints (TextButton& target)
+    {
+        using namespace mutagen::tone;
+        PopupMenu menu, saved;
+        std::vector<Profile> options;
+        auto files = libraryFolder().findChildFiles (File::findFiles, false, "*.json");
+        files.sort();
+        for (int i = 0; i < jmin (128, files.size()); ++i)
+        {
+            Profile f;
+            var data;
+            if (readProfile (files[i], f, data).failed()) continue;
+            options.push_back (f);
+            saved.addItem (int (options.size()), String (f.name));
+        }
+        if (saved.getNumItems() > 0) menu.addSubMenu ("My tones", saved);
+        StringArray families;
+        for (const auto& f : references()) families.addIfNotAlreadyThere (f.instrument);
+        families.sortNatural();
+        for (const auto& family : families)
+        {
+            PopupMenu tones;
+            for (const auto& f : references())
+                if (family == f.instrument)
+                {
+                    options.push_back (f);
+                    tones.addItem (int (options.size()), String (f.name));
+                }
+            menu.addSubMenu (family.startsWith ("AI ") ? family.substring (3) : family, tones);
+        }
+        menu.addSeparator();
+        menu.addItem (int (options.size()) + 1, "Reset Match controls");
+        menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&target)
+                                .withDeletionCheck (*this),
+            [safe = Component::SafePointer<Surface> (this), items = std::move (options)] (int id)
+            {
+                if (safe == nullptr || id <= 0) return;
+                mutagen::tone::setFingerprint (safe->p.apvts,
+                    id <= int (items.size()) ? &items[size_t (id-1)] : nullptr);
+            });
+    }
+
+    void buildMatch()
+    {
+        const auto row = [&] (Page& pg, const char* title, size_t first, size_t end)
+        {
+            pg.row (1);
+            auto& group = pg.group (title);
+            if (first == 0 || first == 16)
+            {
+                group.action = std::make_unique<TextButton> ("Load fingerprint");
+                auto& button = *group.action;
+                button.setName ("Load fingerprint");
+                button.setTooltip ("Apply a reference or a saved tone to the Match controls. The current preset and its effects are kept.");
+                button.onClick = [this, target = &button] { showFingerprints (*target); };
+                group.addAndMakeVisible (button);
+            }
+            for (auto i = first; i < end; ++i)
+            {
+                const auto& control = mutagen::tone::controls[i];
+                group.add (control.id, control.caption);
+            }
+        };
+        auto& match = page ("Match");
+        row (match, "Tone blend and lower harmonics", 0, 8);
+        row (match, "Upper harmonics", 8, 16);
+        auto& response = page ("Response");
+        row (response, "Match dynamics and response", 16, mutagen::tone::modeStart);
+        row (response, "Additional resonances  /  ratios follow the note frequency",
+             mutagen::tone::modeStart, mutagen::tone::numControls);
+        auto& eq = page ("Harmonics");
+        for (size_t start : { 0u, 8u })
+        {
+            eq.row (1);
+            auto& group = eq.group (start ? "Upper partials and EQ response" : "Pitch-tracking EQ  /  gain in dB");
+            for (auto i = start; i < start + 8; ++i)
+            {
+                const auto& item = mutagen::harmonic::controls[i];
+                group.add (item.id, item.caption);
+            }
+        }
+    }
+
     void buildPitch()
     {
         auto& pg = page ("Pitch");
@@ -1076,7 +1169,7 @@ private:
         glide.add ("MONOENABLE", "Mono");
         if (p.apvts.getParameter ("STACKVOICES") != nullptr)
         {
-            auto& stack = pg.group ("Unison and tone", 1.3f);
+            auto& stack = pg.group ("Unison and tone", 1);
             stack.add ("STACKVOICES", "Voice stack", 1.18f);
             stack.add ("DETUNE", "Detune");
             stack.add ("STACKPHASE", "Phase spread");
@@ -1101,9 +1194,13 @@ private:
         const bool acoustic = !name.contains ("Synth") && !acid;
         const bool strings = name == "String Synth";
         tone.row (68);
-        auto& source=tone.group ("", name == "Sampler" ? 5 : 4);
+        const bool secondMenu = name == "Sampler" || p.apvts.getParameter ("RECVOICE") != nullptr;
+        auto& source=tone.group ("", secondMenu ? 6 : 4);
         if (acoustic) source.add ("SAMPLEBANK","Source");
         else source.add ("OSCTYPE","Oscillator");
+       #if defined(MUTAGEN_RECORDED_VOICES)
+        source.add ("RECVOICE","Recorded voice",1.33f);
+       #endif
         if (name == "Sampler") source.add ("SESSIONVOICE","Session",1.12f);
         if (pad || strings) source.add ("OSC2TYPE","Oscillator 2");
         filter (tone.group ("",6));
@@ -1123,6 +1220,9 @@ private:
         else
         {
             for (const auto& spec : macros()) sound.add (spec.id,spec.title);
+           #if defined(MUTAGEN_RECORDED_VOICES)
+            sound.add ("RECMIX","Rec mix");
+           #endif
         }
 
         auto& shape=page ("Envelopes");
@@ -1288,7 +1388,7 @@ private:
             { "DRUMLEVEL_PERC", "Perc", "", 50 },
         };
 
-    if (key.contains ("piano"))
+    if (key.contains ("piano") && ! AIMS_MODELLED_INSTRUMENT)
         return {
             { "CUTOFF", "Tone", "Brightness and felt" },
             { "FILTERENVAMOUNT", "Hammer", "Transient snap" },
@@ -1327,6 +1427,19 @@ private:
             { "FXMIX", "Ensemble", "Width and movement" },
         };
 
+   #if AIMS_MODELLED_INSTRUMENT
+    if (key.isNotEmpty())
+        return {
+            { "ACEXCITE", mutagen::acoustic::macros[0], "Articulation and strength" },
+            { "ACSHAPE", mutagen::acoustic::macros[1], "Resonant character" },
+            { "ACMOTION", mutagen::acoustic::macros[2], "Movement of sustained notes" },
+            { "CUTOFF", "Tone", "High frequency roll-off" },
+            { "AMPATTACK", "Attack", "Time to reach full level" },
+            { "AMPRELEASE", "Release", "Note-off decay" },
+            { "REVERBMIX", "Room", "Stage ambience" },
+            { "FXMIX", "Ensemble", "Chorus mix" },
+        };
+   #endif
     if (key.contains ("flute"))
         return {
             { "CUTOFF", "Tone", "Air brightness" },
@@ -1425,7 +1538,7 @@ private:
             padControls[selectedPad]->setVisible (false);
             selectedPad=i;
             pads[i]->setToggleState (true,dontSendNotification);
-            padControls[i]->setVisible (true);
+            showPadControls();
             updateSamples();
             repaint (inspector);
             repaint (header);
@@ -1434,6 +1547,16 @@ private:
         pads[i]->pulse();
         p.previewDrumPad (36+i);
     }
+    void showPadControls()
+    {
+        const bool kick = selectedPad == 0;
+        const bool synth = kick && kickPage.getToggleState();
+        kickPage.setVisible (kick);
+        kickPage.setButtonText (synth ? "Pad controls" : "Kick synth");
+        padControls[selectedPad]->setVisible (!synth);
+        kickDials->setVisible (synth);
+    }
+
     void buildPads()
     {
         for (int i=0; i<p.externalPadCount(); ++i)
@@ -1442,6 +1565,7 @@ private:
             makePad (state.title,state.midiNote);
             auto* g=padControls.add (new Group (p,lf,"Pad sound"));
             g->add (p.externalPadLevelParameterId (i),"Level");
+            g->add (p.padPanId (i),"Pan");
             g->add (p.padTuningId (i),"Tune");
             g->add (p.padAttackId (i),"Attack");
             g->add (p.externalPadSustainParameterId (i),"Hold");
@@ -1451,8 +1575,20 @@ private:
         }
         if (!pads.isEmpty())
         {
+            kickDials=std::make_unique<Group> (p,lf,"Kick synth");
+            for (const auto& control : mutagen::kick::controls)
+                kickDials->add (control.id,control.caption);
+            addChildComponent (*kickDials);
+            addAndMakeVisible (kickPage);
+            kickPage.setTooltip ("Blend a descending sine with this pad. Hold and Release shape the tail.");
+            kickPage.onClick = [this]
+            {
+                kickPage.setToggleState (!kickPage.getToggleState(),dontSendNotification);
+                showPadControls();
+            };
+            kickPage.setToggleState (p.apvts.getParameter ("KICKMIX")->getValue() > 0,dontSendNotification);
             pads[0]->setToggleState (true,dontSendNotification);
-            padControls[0]->setVisible (true);
+            showPadControls();
             updateSamples();
         }
     }
@@ -1473,14 +1609,21 @@ private:
         {
             auto& button=*pads[i];
             const auto state=p.getExternalPadState (i);
+            auto sound=state.sample;
+            if (i==0)
+            {
+                const float mix=p.apvts.getParameter ("KICKMIX")->getValue();
+                if (mix>=.9999f)sound="Synth kick";
+                else if (mix>0.f)sound="Synth + "+sound;
+            }
             const float gain=p.apvts.getParameter (p.externalPadLevelParameterId (i))->getValue();
-            if (state.sample!=button.sample || state.title!=button.title || button.level!=gain
+            if (sound!=button.sample || state.title!=button.title || button.level!=gain
                 || displayedKit!=state.preset)
             {
                 button.title=state.title;
                 button.setName (state.title + " " + state.note);
-                button.sample=state.sample;
-                button.setTooltip (state.title+"  /  "+state.preset+"  /  "+state.sample);
+                button.sample=sound;
+                button.setTooltip (state.title+"  /  "+state.preset+"  /  "+sound);
                 button.level=gain;
                 button.repaint();
             }
@@ -1492,9 +1635,9 @@ private:
                                           : "No imported one-shots for this pad");
             prev.setEnabled (state.canStepLeft);
             next.setEnabled (state.canStepRight);
-            if (sampleName!=state.sample || sampleBank!=state.preset)
+            if (sampleName!=sound || sampleBank!=state.preset)
             {
-                sampleName=state.sample; sampleBank=state.preset;
+                sampleName=sound; sampleBank=state.preset;
                 repaint (inspector);
                 repaint (header);
             }
@@ -1753,7 +1896,9 @@ private:
             auto tools=area.removeFromBottom (137);
             auto dials=tools.removeFromRight (roundToInt (getWidth()*.56f));
             for(auto* group:padControls)group->setBounds (dials);
+            if (kickDials)kickDials->setBounds (dials);
             tools.removeFromRight (10);inspector=tools;
+            kickPage.setBounds (tools.reduced (17,10).removeFromTop (28).removeFromRight (123));
             auto nav=tools.reduced (17,12).removeFromBottom (36);
             prev.setBounds (nav.removeFromLeft (40)); nav.removeFromLeft (6);
             next.setBounds (nav.removeFromLeft (40));
@@ -1810,7 +1955,7 @@ private:
             nav.removeFromRight (148);
             drawCaption (g,nav,p.getExternalPadState (selectedPad).personalSlot > 0 ? sampleBank
                                 : (prev.isEnabled() || next.isEnabled() ? "Change sample" : "Single sample"),15,muted);
-            drawCaption (g,r.removeFromTop(26),pads[selectedPad]->title+"     "+pads[selectedPad]->note,16,lf.accent,Justification::centredLeft,true);
+            drawCaption (g,r.removeFromTop(26).withTrimmedRight(selectedPad==0?128:0),pads[selectedPad]->title+"     "+pads[selectedPad]->note,16,lf.accent,Justification::centredLeft,true);
             drawCaption (g,r.translated(0,-4),sampleName,19,ink,Justification::centredLeft,true);
         }
         if(keyboard)drawCaption (g,footer.withWidth(79).withHeight(34),"Octave "+String(octave-2),14,muted,Justification::centred,true);
@@ -1845,12 +1990,13 @@ private:
     Processor& p;
     String name,sampleBank,sampleName,displayedKit;
     Style lf;
-    Key prev,next,listen,panic,lower,upper,hold,random,bypassAutomation,browse;
+    Key prev,next,listen,panic,lower,upper,hold,random,bypassAutomation,browse,kickPage;
+    std::unique_ptr<Group> kickDials;
     std::unique_ptr<PadLibrary> library;
     std::unique_ptr<State::ButtonAttachment> automationAttachment;
     ComboBox preset;
     std::unique_ptr<State::ComboBoxAttachment> presetAttachment;
-    std::unique_ptr<ParameterAttachment> kitWatch, mixWatch, roomWatch;
+    std::unique_ptr<ParameterAttachment> kitWatch, mixWatch, roomWatch, concertWatch;
     OwnedArray<Key> tabs, oscSelect;
     OwnedArray<Page> pages;
     OwnedArray<Pad> pads;

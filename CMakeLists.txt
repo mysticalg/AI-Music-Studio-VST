@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(AdvancedVSTi VERSION 0.4.6)
+project(AdvancedVSTi VERSION 0.4.10)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,16 +59,32 @@ if(EXISTS "${AIMS_TR909_IMAGE}")
 endif()
 juce_add_binary_data(AIMusicStudioVirusAssets SOURCES ${AIMS_ASSET_SOURCES} Source/Hardware.png)
 
-# Link the modelled and Live Room kits only into VEC. The sound bank is rendered
-# offline by tools/RenderDrumMachines.py and needs no Python runtime to play.
+# Kits are built offline by RenderDrumMachines.py and concert_drums.py.
+# Neither sample acquisition nor Python is required by the VST.
 juce_add_binary_data(MutagenMachineAssets HEADER_NAME MutagenMachines.h
-    NAMESPACE MutagenMachines SOURCES Source/DrumMachines.mtg)
+    NAMESPACE MutagenMachines SOURCES Source/DrumMachines.mtg Source/ConcertDrums.mtg)
 set_target_properties(MutagenMachineAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 juce_add_binary_data(MutagenSessionAssets HEADER_NAME MutagenSessionBank.h
     NAMESPACE MutagenSessionBank SOURCES Source/SessionTones.mtg)
 set_target_properties(MutagenSessionAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
 option(AIMS_BUILD_SCREENSHOT_EXPORTERS "Build helper executables that render UI screenshots for the GitHub Pages catalog." OFF)
+
+# Link a separate, self-contained set of recorded keys into each acoustic
+# instrument. Targets without a recording set have no additional dependencies.
+function(mutagen_recordings destination variant)
+  set(bank "${CMAKE_CURRENT_SOURCE_DIR}/Source/Recitals/${variant}/Recital.mtg")
+  if(EXISTS "${bank}")
+    set(asset "${variant}Recitals")
+    if(NOT TARGET ${asset})
+      juce_add_binary_data(${asset} HEADER_NAME MutagenRecitals.h
+          NAMESPACE MutagenRecitals SOURCES "${bank}")
+      set_target_properties(${asset} PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+    endif()
+    target_compile_definitions(${destination} PRIVATE MUTAGEN_RECORDED_VOICES=1)
+    target_link_libraries(${destination} PRIVATE ${asset})
+  endif()
+endfunction()
 
 function(add_ai_music_vst3 target_name product_name plugin_code flavor_code bundle_id)
   juce_add_plugin(${target_name}
@@ -86,6 +102,7 @@ function(add_ai_music_vst3 target_name product_name plugin_code flavor_code bund
       PRODUCT_NAME "${product_name}")
 
   juce_generate_juce_header(${target_name})
+  mutagen_recordings(${target_name} ${target_name})
 
   target_sources(${target_name}
       PRIVATE
@@ -129,6 +146,7 @@ function(add_ai_music_screenshot_exporter target_name product_name flavor_code)
       PRODUCT_NAME "${product_name} Screenshot Exporter")
 
   juce_generate_juce_header(${exporter_target})
+  mutagen_recordings(${exporter_target} ${target_name})
 
   target_sources(${exporter_target}
       PRIVATE
@@ -181,6 +199,13 @@ add_ai_music_vst3(AIFlute "AI Flute" AIFt 14 com.aimusicstudio.aiflute)
 add_ai_music_vst3(AISaxophone "AI Saxophone" AISx 15 com.aimusicstudio.aisaxophone)
 add_ai_music_vst3(AIBassGuitar "AI Bass Guitar" AIBG 16 com.aimusicstudio.aibassguitar)
 add_ai_music_vst3(AIOrgan "AI Organ" AIOr 17 com.aimusicstudio.aiorgan)
+add_ai_music_vst3(AIBrass "AI Brass" AIBr 18 com.aimusicstudio.aibrass)
+add_ai_music_vst3(AIMallets "AI Mallets" AIMl 19 com.aimusicstudio.aimallets)
+add_ai_music_vst3(AIChoir "AI Choir" AICh 20 com.aimusicstudio.aichoir)
+add_ai_music_vst3(AIReeds "AI Reeds" AIRd 21 com.aimusicstudio.aireeds)
+add_ai_music_vst3(AIHarp "AI Harp" AIHp 22 com.aimusicstudio.aiharp)
+add_ai_music_vst3(AIElectricPiano "AI Electric Piano" AIEp 23 com.aimusicstudio.aielectricpiano)
+add_ai_music_vst3(AIUprightBass "AI Upright Bass" AIUb 24 com.aimusicstudio.aiuprightbass)
 
 if(AIMS_BUILD_SCREENSHOT_EXPORTERS)
   add_ai_music_screenshot_exporter(VirusSynth "Virus Synth" 0)
@@ -203,6 +228,13 @@ if(AIMS_BUILD_SCREENSHOT_EXPORTERS)
   add_ai_music_screenshot_exporter(AISaxophone "AI Saxophone" 15)
   add_ai_music_screenshot_exporter(AIBassGuitar "AI Bass Guitar" 16)
   add_ai_music_screenshot_exporter(AIOrgan "AI Organ" 17)
+  add_ai_music_screenshot_exporter(AIBrass "AI Brass" 18)
+  add_ai_music_screenshot_exporter(AIMallets "AI Mallets" 19)
+  add_ai_music_screenshot_exporter(AIChoir "AI Choir" 20)
+  add_ai_music_screenshot_exporter(AIReeds "AI Reeds" 21)
+  add_ai_music_screenshot_exporter(AIHarp "AI Harp" 22)
+  add_ai_music_screenshot_exporter(AIElectricPiano "AI Electric Piano" 23)
+  add_ai_music_screenshot_exporter(AIUprightBass "AI Upright Bass" 24)
 endif()
 
 if(EXISTS "${AIMS_VEC1_LIBRARY_DIR}")

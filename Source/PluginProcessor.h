@@ -2,6 +2,12 @@
 
 #include <JuceHeader.h>
 #include "MusicalEnvelope.h"
+#include "ToneMatch.h"
+#include "HarmonicEQ.h"
+#include "KickModel.h"
+#if defined(MUTAGEN_RECORDED_VOICES)
+#include "Recital.h"
+#endif
 #include <memory>
 #include <map>
 #include <mutex>
@@ -12,6 +18,10 @@
 
 #if AIMS_INSTRUMENT_FLAVOR == 7
 #include "SessionTones.h"
+#endif
+#define AIMS_MODELLED_INSTRUMENT (AIMS_INSTRUMENT_FLAVOR >= 18 && AIMS_INSTRUMENT_FLAVOR <= 24)
+#if AIMS_MODELLED_INSTRUMENT
+#include "AcousticModels.h"
 #endif
 
 class AdvancedVSTiAudioProcessor final : public juce::AudioProcessor,
@@ -86,6 +96,7 @@ public:
     [[nodiscard]] static juce::StringArray drumKitNames();
     [[nodiscard]] static juce::String padTuningId (int pad) { return "VECPADTUNE_" + juce::String (pad + 1); }
     [[nodiscard]] static juce::String padAttackId (int pad) { return "VECPADATTACK_" + juce::String (pad + 1); }
+    [[nodiscard]] static juce::String padPanId (int pad) { return "VECPADPAN_" + juce::String (pad + 1); }
     [[nodiscard]] ExternalPadState getExternalPadState (int padIndex) const;
     void stepExternalPadSample (int padIndex, int delta);
     [[nodiscard]] const std::vector<PersonalPadChoice>& personalPadChoices (int padIndex) const;
@@ -124,6 +135,11 @@ public:
     juce::AudioProcessorValueTreeState apvts;
 
 private:
+    mutagen::tone::Bank matching;
+    mutagen::harmonic::Bank harmonics;
+   #if defined(MUTAGEN_RECORDED_VOICES)
+    const mutagen::recital::Bank& performer = mutagen::recital::Bank::shared();
+   #endif
     enum class InstrumentFlavor
     {
         advanced = 0,
@@ -143,7 +159,14 @@ private:
         flute,
         saxophone,
         bassGuitar,
-        organ
+        organ,
+        brass,
+        mallets,
+        choir,
+        reeds,
+        harp,
+        electricPiano,
+        uprightBass
     };
 
     static constexpr int drumVoiceLevelCount = 15;
@@ -230,6 +253,14 @@ private:
 
     struct VoiceState
     {
+        mutagen::tone::Voice matchVoice;
+        mutagen::harmonic::Voice harmonicEQ;
+       #if defined(MUTAGEN_RECORDED_VOICES)
+        mutagen::recital::Voice recording;
+       #endif
+       #if AIMS_MODELLED_INSTRUMENT
+        mutagen::acoustic::Voice acoustic;
+       #endif
         bool active = false;
         bool arpControlled = false;
         int midiNote = -1;
@@ -263,6 +294,7 @@ private:
         double externalSamplePosition = 0.0;
         double padStep = 1.0;
         int padFilter = -1;
+        mutagen::kick::Voice kick;
         float padAttackRate = 0.0f, padAttackPhase = 1.0f;
         float externalSampleGain = 1.0f;
         float externalSampleTuneSemitones = 0.0f;
@@ -440,6 +472,13 @@ private:
         float drumSnareTone = 0.5f;
         float drumSnareSnappy = 0.5f;
         int sampleBank = 0;
+       #if defined(MUTAGEN_RECORDED_VOICES)
+        int recording = 0;
+        float recordedMix = 1;
+       #endif
+       #if AIMS_MODELLED_INSTRUMENT
+        float excite = 0, shape = 0, motion = 0;
+       #endif
         float sampleStart = 0.0f;
         float sampleEnd = 1.0f;
         std::array<float, drumVoiceLevelCount> drumVoiceTunes {
@@ -611,6 +650,7 @@ private:
 
     double currentSampleRate = 44100.0;
     juce::Random random;
+    bool offlineSeeded = false;
     // Prepared off the callback. A note may retain its library while a new bank plays.
     std::array<juce::AudioBuffer<float>, 6> generatedBanks;
     std::array<std::shared_ptr<const AcousticSampleLibrary>, 4> acousticBanks;
@@ -618,10 +658,13 @@ private:
     RenderParameters baseParams;
     bool wasPlaying = false;
     int fadeSamples = 192;
-    std::array<std::array<std::atomic<float>*, 6>, vecPadCount> padControls {};
+    std::array<std::array<std::atomic<float>*, 7>, vecPadCount> padControls {};
+    mutagen::kick::Values kickControls {};
+    std::array<float, vecPadCount> padPosition {}, padCentre {};
     std::atomic<float>* kitSelector = nullptr;
     std::atomic<float>* mixSelector = nullptr;
     std::atomic<float>* roomSelector = nullptr;
+    std::atomic<float>* concertSelector = nullptr;
     // Per-pad, per-layer alternation. Only the render thread advances these.
     std::array<std::array<unsigned, 3>, vecPadCount> roomStrikes {};
     [[nodiscard]] static juce::String linnVariantId (int pad) { return "VECKITVOICE_" + juce::String (pad + 1); }
@@ -635,12 +678,12 @@ private:
     // Keep the virtual machines independent of the main sample selection.
     // Its indices belong to saved projects and must never be re-ordered.
     using PadBank = std::array<std::vector<std::shared_ptr<const ExternalSampleData>>, vecPadCount>;
-    static constexpr int builtInKits = 11;
+    static constexpr int builtInKits = 12;
     static constexpr int lmStudioKit = 2;
     static constexpr int ldStudioKit = 8;
     // Retain the original host's eleven normalised VECKIT values, including
     // 1.0 for the user's kit. The two performance sounds are a separate layer.
-    static constexpr int localKit = 10, consoleKit = 11, localMix = 12, liveRoomKit = 13;
+    static constexpr int localKit = 10, consoleKit = 11, localMix = 12, liveRoomKit = 13, concertKit = 14;
     struct PadCatalogue
     {
         struct SampleEntry
@@ -663,6 +706,7 @@ private:
         std::map<juce::String, SampleEntry> sounds;
     };
     static void loadFactoryKits (PadCatalogue&);
+    static void loadKitData (PadCatalogue&, const char*, int);
     [[nodiscard]] const PadBank* kitAt (int index) const noexcept;
     std::shared_ptr<PadCatalogue> padCatalogue;
     std::array<std::shared_ptr<const ExternalSampleData>, vecPadCount> externalPadSamples {};
@@ -782,6 +826,20 @@ private:
         return InstrumentFlavor::bassGuitar;
 #elif AIMS_INSTRUMENT_FLAVOR == 17
         return InstrumentFlavor::organ;
+#elif AIMS_INSTRUMENT_FLAVOR == 18
+        return InstrumentFlavor::brass;
+#elif AIMS_INSTRUMENT_FLAVOR == 19
+        return InstrumentFlavor::mallets;
+#elif AIMS_INSTRUMENT_FLAVOR == 20
+        return InstrumentFlavor::choir;
+#elif AIMS_INSTRUMENT_FLAVOR == 21
+        return InstrumentFlavor::reeds;
+#elif AIMS_INSTRUMENT_FLAVOR == 22
+        return InstrumentFlavor::harp;
+#elif AIMS_INSTRUMENT_FLAVOR == 23
+        return InstrumentFlavor::electricPiano;
+#elif AIMS_INSTRUMENT_FLAVOR == 24
+        return InstrumentFlavor::uprightBass;
 #else
         return InstrumentFlavor::advanced;
 #endif
@@ -799,9 +857,14 @@ private:
         return buildFlavor() == InstrumentFlavor::drumMachine || buildFlavor() == InstrumentFlavor::drum808;
     }
 
+    [[nodiscard]] static constexpr bool isModelledFlavor() noexcept
+    {
+        return AIMS_MODELLED_INSTRUMENT;
+    }
+
     [[nodiscard]] static constexpr bool isAcousticFlavor() noexcept
     {
-        return buildFlavor() == InstrumentFlavor::piano
+        return isModelledFlavor() || buildFlavor() == InstrumentFlavor::piano
                || buildFlavor() == InstrumentFlavor::stringEnsemble
                || buildFlavor() == InstrumentFlavor::violin
                || buildFlavor() == InstrumentFlavor::flute

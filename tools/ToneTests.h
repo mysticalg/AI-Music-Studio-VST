@@ -1,0 +1,164 @@
+#pragma once
+
+namespace checks
+{
+inline int playableDials (juce::Component& parent)
+{
+    int count = 0;
+    for (auto* child : parent.getChildren())
+    {
+        if (! child->isVisible()) continue;
+        if (dynamic_cast<juce::Slider*> (child) && child->getHeight() >= 54 && child->getWidth() >= 60)
+            ++count;
+        count += playableDials (*child);
+    }
+    return count;
+}
+
+inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& editor, const juce::File& output)
+{
+    using namespace mutagen::tone;
+    if (!choosePage (editor, "Harmonics") || playableDials (editor) != 16 ||
+        !writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f),
+                   output.getSiblingFile (output.getFileNameWithoutExtension() + "-harmonics.png"))) return false;
+    if (! choosePage (editor, "Response") || playableDials (editor) != 16) return false;
+    if (! writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f),
+                    output.getSiblingFile (output.getFileNameWithoutExtension() + "-response.png"))) return false;
+    if (! choosePage (editor, "Match") || playableDials (editor) != 16) return false;
+    auto& state = p.apvts;
+    auto* blend = state.getParameter ("MTBLEND");
+    if (blend == nullptr || blend->getValue() != 0.f) return false;
+    juce::MemoryBlock original;
+    p.getStateInformation (original);
+    {
+        using namespace mutagen::harmonic;
+        auto* high = state.getParameter ("HEQ03");
+        if (high == nullptr || std::abs (high->getValue()-.5f)>.001f) return false;
+        for (const double sr : { 22050., 44100., 48000., 96000., 192000. })
+        {
+            high->setValueNotifyingHost (.5f);
+            mutagen::harmonic::Bank eq;
+            eq.prepare (state,sr);
+            mutagen::harmonic::Voice voice;
+            if (eq.active || voice.apply (eq,.1295f,440.f) != .1295f) return false;
+            high->setValueNotifyingHost (high->convertTo0to1 (6.f));
+            eq.read();
+            double energy=0, power=0;
+            for (int i=0; i<sr*.36; ++i)
+            {
+                const float in=.17f*std::sin (float (tau*i*660./sr));
+                const auto out=voice.apply (eq,in,220.f);
+                if (i>sr*.18) {energy+=in*in;power+=out*out;}
+            }
+            if (std::abs (10.*std::log10 (power/energy)-6.)>.02) return false;
+            for (int i=0; i<32768; ++i)
+            {
+                const auto note=20.f*std::exp2 (float (i%8000)/820.f);
+                const auto out=voice.apply (eq,.1f*std::sin (.23f*i),note);
+                if (!std::isfinite (out) || std::abs (out)>6.f) return false;
+            }
+        }
+        juce::MemoryBlock wet;
+        p.getStateInformation (wet);
+        high->setValueNotifyingHost (.5f);
+        p.setStateInformation (wet.getData(), int (wet.getSize()));
+        if (std::abs (high->convertFrom0to1 (high->getValue())-6.f)>.001f) return false;
+        p.setStateInformation (original.getData(), int (original.getSize()));
+        std::cout << "Pitch-tracking EQ and flat bypass verified at five rates. ";
+    }
+   #if defined(MUTAGEN_RECORDED_VOICES)
+    auto* microphone = state.getParameter ("RECVOICE");
+    const auto& bank = mutagen::recital::Bank::shared();
+    if (microphone == nullptr || bank.patches.empty() || microphone->getValue() != 0.f) return false;
+    for (int i = 1; i < bank.names.size(); ++i)
+    {
+        microphone->setValueNotifyingHost (microphone->convertTo0to1 (float (i)));
+        juce::MemoryBlock memory;
+        p.getStateInformation (memory);
+        microphone->setValueNotifyingHost (0.f);
+        p.setStateInformation (memory.getData(), int (memory.getSize()));
+        if (int (state.getRawParameterValue ("RECVOICE")->load()) != i) return false;
+        for (int key : { 28, 52, 72, 97 })
+        {
+            mutagen::recital::Voice sample;
+            sample.start (bank, i, key, .65f, 1.f, 44100.);
+            const float hz = float (juce::MidiMessage::getMidiNoteInHertz (key));
+            float peak = 0;
+            for (int j = 0; j < 182000; ++j)
+            {
+                const float v = sample.render (0.f, hz, 1.f);
+                if (! std::isfinite (v) || std::abs (v) > 2.f) return false;
+                peak = std::max (peak, std::abs (v));
+            }
+            if (peak < .01f) return false;
+        }
+    }
+    if (!choosePage (editor, "Instrument") ||
+        !writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f),
+                   output.getSiblingFile (output.getFileNameWithoutExtension() + "-player.png"))) return false;
+    std::cout << bank.patches.size() << " recorded instruments checked. ";
+    p.setStateInformation (original.getData(), int (original.getSize()));
+    if (! choosePage (editor, "Match")) return false;
+   #endif
+    for (const auto& source : references())
+    {
+        setFingerprint (state, &source);
+        juce::MemoryBlock saved;
+        p.getStateInformation (saved);
+        setFingerprint (state, nullptr);
+        if (blend->getValue() > 0.f) return false;
+        p.setStateInformation (saved.getData(), int (saved.getSize()));
+        if (std::abs (blend->getValue() - .86f) > .001f) return false;
+        for (size_t i = 0; i < ratios.size(); ++i)
+            if (std::abs (state.getParameter (controls[i+1].id)->getValue() - source.partials[i]) > .0001f)
+                return false;
+        for (size_t i = 0; i < source.modes.size(); ++i)
+        {
+            auto* ratio = state.getRawParameterValue (controls[modeStart+2*i].id);
+            auto* amount = state.getRawParameterValue (controls[modeStart+2*i+1].id);
+            if (std::abs (ratio->load() - source.modes[i].ratio) > .0001f ||
+                std::abs (amount->load() - 100.f * source.modes[i].amplitude) > .001f)
+                return false;
+        }
+        juce::AudioBuffer<float> buffer (2, 512);
+        juce::MidiBuffer midi;
+        float peak = 0.f;
+        for (int block = 0; block < 64; ++block)
+        {
+            midi.clear();
+            buffer.clear();
+            if (block == 0) midi.addEvent (juce::MidiMessage::noteOn (1, 62, .8f), 0);
+            if (block == 42) midi.addEvent (juce::MidiMessage::noteOff (1, 62), 0);
+            p.processBlock (buffer, midi);
+            const auto level = buffer.getMagnitude (0, 512);
+            if (! std::isfinite (level) || level > 6.f) return false;
+            peak = std::max (peak, level);
+        }
+        if (peak < .0001f) return false;
+        p.panicAllNotes();
+    }
+    auto patch = state.copyState();
+   #if defined(MUTAGEN_RECORDED_VOICES)
+    patch.removeChild (patch.getChildWithProperty ("id", "RECVOICE"), nullptr);
+    patch.removeChild (patch.getChildWithProperty ("id", "RECMIX"), nullptr);
+    microphone->setValueNotifyingHost (1.f);
+   #endif
+    for (const auto& item : controls)
+        patch.removeChild (patch.getChildWithProperty ("id", item.id), nullptr);
+    for (const auto& item : mutagen::harmonic::controls)
+        patch.removeChild (patch.getChildWithProperty ("id", item.id), nullptr);
+    state.getParameter ("HEQ01")->setValueNotifyingHost (1.f);
+    juce::MemoryBlock legacy;
+    juce::AudioProcessor::copyXmlToBinary (*patch.createXml(), legacy);
+    p.setStateInformation (legacy.getData(), int (legacy.getSize()));
+   #if defined(MUTAGEN_RECORDED_VOICES)
+    if (microphone->getValue() != 0.f) return false;
+   #endif
+    if (blend->getValue() != 0.f) return false;
+    if (std::abs (state.getParameter ("HEQ01")->getValue()-.5f)>.001f) return false;
+    p.setStateInformation (original.getData(), int (original.getSize()));
+    setFingerprint (state, &references().front());
+    std::cout << references().size() << " profiles, legacy reset and host recall passed.\n";
+    return writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f), output);
+}
+} // namespace checks
