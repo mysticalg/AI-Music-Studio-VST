@@ -1,15 +1,25 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(AdvancedVSTi VERSION 0.2.0)
+project(AdvancedVSTi VERSION 0.4.10)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# The published pack and the Studio versions share plug-in IDs but have
+# different parameter layouts. Build only one set per output directory.
+option(AIMS_CLASSIC_PACK "Build the original catalog instruments and FX" OFF)
+option(AIMS_BUILD_SCREENSHOT_EXPORTERS "Build UI screenshot exporters" OFF)
+option(AIMS_BUILD_STANDALONE "Build standalone apps alongside VST3 modules" ON)
+set(AIMS_FORMATS VST3)
+if(AIMS_BUILD_STANDALONE)
+  list(APPEND AIMS_FORMATS Standalone)
+endif()
 
 if(NOT DEFINED JUCE_DIR)
   message(FATAL_ERROR "Set -DJUCE_DIR=/path/to/JUCE")
 endif()
 
-add_subdirectory(${JUCE_DIR} JUCE)
+add_subdirectory("${JUCE_DIR}" JUCE)
 
 set(AIMS_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 get_filename_component(AIMS_REPO_ROOT "${AIMS_REPO_ROOT}" ABSOLUTE)
@@ -46,33 +56,21 @@ endfunction()
 set(AIMS_BINARY_DATA_PLACEHOLDER "${CMAKE_CURRENT_SOURCE_DIR}/Source/BinaryDataPlaceholder.txt")
 set(AIMS_ASSET_SOURCES "${AIMS_BINARY_DATA_PLACEHOLDER}")
 set(AIMS_HAS_TR909_IMAGE 0)
-set(AIMS_VEC1_LIBRARY_DIR "D:/OneDrive/Music/Sound Design/Sample Library/sample library/VEC1" CACHE PATH "Path to the optional VEC1 sample library.")
-set(AIMS_PIANO_LIBRARY_DIR "" CACHE PATH "Path to the optional Splendid Grand Piano library.")
-set(AIMS_OPEN_INSTRUMENT_SAMPLES_DIR "" CACHE PATH "Path to the optional OpenInstrumentSamples library root.")
-set(AIMS_VEC1_EFFECTIVE_LIBRARY_DIR "${AIMS_VEC1_LIBRARY_DIR}")
-if(NOT EXISTS "${AIMS_VEC1_EFFECTIVE_LIBRARY_DIR}")
-  aims_resolve_cache_dir(AIMS_VEC1_AUTODETECTED_LIBRARY_DIR "VEC1")
-  if(EXISTS "${AIMS_VEC1_AUTODETECTED_LIBRARY_DIR}")
-    set(AIMS_VEC1_EFFECTIVE_LIBRARY_DIR "${AIMS_VEC1_AUTODETECTED_LIBRARY_DIR}")
+set(AIMS_VEC1_LIBRARY_DIR "" CACHE PATH "Optional local pad library for private builds")
+set(AIMS_PIANO_LIBRARY_DIR "" CACHE PATH "Optional Splendid Grand Piano library")
+set(AIMS_OPEN_INSTRUMENT_SAMPLES_DIR "" CACHE PATH "Optional OpenInstrumentSamples library")
+function(aims_resolve_library kind folder)
+  set(resolved "${AIMS_${kind}_LIBRARY_DIR}")
+  if(NOT resolved)
+    aims_resolve_cache_dir(resolved "${folder}")
   endif()
-endif()
-set(AIMS_PIANO_EFFECTIVE_LIBRARY_DIR "${AIMS_PIANO_LIBRARY_DIR}")
-if(NOT EXISTS "${AIMS_PIANO_EFFECTIVE_LIBRARY_DIR}")
-  aims_resolve_cache_dir(AIMS_PIANO_AUTODETECTED_LIBRARY_DIR "SplendidGrandPiano")
-  if(EXISTS "${AIMS_PIANO_AUTODETECTED_LIBRARY_DIR}")
-    set(AIMS_PIANO_EFFECTIVE_LIBRARY_DIR "${AIMS_PIANO_AUTODETECTED_LIBRARY_DIR}")
-  endif()
-endif()
-set(AIMS_OPEN_INSTRUMENT_SAMPLES_EFFECTIVE_LIBRARY_DIR "${AIMS_OPEN_INSTRUMENT_SAMPLES_DIR}")
-if(NOT EXISTS "${AIMS_OPEN_INSTRUMENT_SAMPLES_EFFECTIVE_LIBRARY_DIR}")
-  aims_resolve_cache_dir(AIMS_OPEN_INSTRUMENT_SAMPLES_AUTODETECTED_LIBRARY_DIR "OpenInstrumentSamples")
-  if(EXISTS "${AIMS_OPEN_INSTRUMENT_SAMPLES_AUTODETECTED_LIBRARY_DIR}")
-    set(AIMS_OPEN_INSTRUMENT_SAMPLES_EFFECTIVE_LIBRARY_DIR "${AIMS_OPEN_INSTRUMENT_SAMPLES_AUTODETECTED_LIBRARY_DIR}")
-  endif()
-endif()
-set(AIMS_VEC1_EFFECTIVE_LIBRARY_DIR "${AIMS_VEC1_EFFECTIVE_LIBRARY_DIR}" CACHE INTERNAL "Resolved path to the VEC1 sample library." FORCE)
-set(AIMS_PIANO_EFFECTIVE_LIBRARY_DIR "${AIMS_PIANO_EFFECTIVE_LIBRARY_DIR}" CACHE INTERNAL "Resolved path to the Splendid Grand Piano library." FORCE)
-set(AIMS_OPEN_INSTRUMENT_SAMPLES_EFFECTIVE_LIBRARY_DIR "${AIMS_OPEN_INSTRUMENT_SAMPLES_EFFECTIVE_LIBRARY_DIR}" CACHE INTERNAL "Resolved path to the OpenInstrumentSamples library." FORCE)
+  set(AIMS_${kind}_EFFECTIVE_LIBRARY_DIR "${resolved}" CACHE INTERNAL "Resolved ${folder} library" FORCE)
+endfunction()
+aims_resolve_library(PIANO SplendidGrandPiano)
+aims_resolve_library(OPEN_INSTRUMENT_SAMPLES OpenInstrumentSamples)
+# A personal pad library is an explicit opt-in, even if a cache is present.
+set(AIMS_VEC1_EFFECTIVE_LIBRARY_DIR "${AIMS_VEC1_LIBRARY_DIR}" CACHE INTERNAL "Selected private pad library" FORCE)
+
 set(AIMS_TR909_IMAGE "${AIMS_REPO_ROOT}/tr9092.jpg")
 if(NOT EXISTS "${AIMS_TR909_IMAGE}" AND EXISTS "${AIMS_HOST_REPO_ROOT}/tr9092.jpg")
   set(AIMS_TR909_IMAGE "${AIMS_HOST_REPO_ROOT}/tr9092.jpg")
@@ -81,158 +79,123 @@ if(EXISTS "${AIMS_TR909_IMAGE}")
   list(APPEND AIMS_ASSET_SOURCES "${AIMS_TR909_IMAGE}")
   set(AIMS_HAS_TR909_IMAGE 1)
 endif()
+if(AIMS_CLASSIC_PACK)
+  set(AIMS_SOURCE_DIR Source/Classic)
+  set(AIMS_EXPORTER Source/Classic/ScreenshotExporterMain.cpp)
+else()
+  set(AIMS_SOURCE_DIR Source)
+  set(AIMS_EXPORTER tools/ScreenshotExporterMain.cpp)
+  list(APPEND AIMS_ASSET_SOURCES Source/Hardware.png)
+  # Kits are built offline by RenderDrumMachines.py and concert_drums.py.
+  # Neither sample acquisition nor Python is required by the VST.
+  juce_add_binary_data(MutagenMachineAssets HEADER_NAME MutagenMachines.h
+      NAMESPACE MutagenMachines SOURCES Source/DrumMachines.mtg Source/ConcertDrums.mtg)
+  set_target_properties(MutagenMachineAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+  juce_add_binary_data(MutagenSessionAssets HEADER_NAME MutagenSessionBank.h
+      NAMESPACE MutagenSessionBank SOURCES Source/SessionTones.mtg)
+  set_target_properties(MutagenSessionAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+endif()
 juce_add_binary_data(AIMusicStudioVirusAssets SOURCES ${AIMS_ASSET_SOURCES})
+set_target_properties(AIMusicStudioVirusAssets PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
-option(AIMS_BUILD_SCREENSHOT_EXPORTERS "Build helper executables that render UI screenshots for the GitHub Pages catalog." OFF)
-
-function(add_ai_music_vst3 target_name product_name plugin_code flavor_code bundle_id)
-  juce_add_plugin(${target_name}
-      COMPANY_NAME "AI Music Studio"
-      BUNDLE_ID ${bundle_id}
-      IS_SYNTH TRUE
-      NEEDS_MIDI_INPUT TRUE
-      NEEDS_MIDI_OUTPUT FALSE
-      IS_MIDI_EFFECT FALSE
-      EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-      COPY_PLUGIN_AFTER_BUILD FALSE
-      PLUGIN_MANUFACTURER_CODE AIms
-      PLUGIN_CODE ${plugin_code}
-      FORMATS VST3 Standalone
-      PRODUCT_NAME "${product_name}")
-
-  juce_generate_juce_header(${target_name})
-
-  target_sources(${target_name}
-      PRIVATE
-        Source/PluginProcessor.cpp
-        Source/PluginProcessor.h
-        Source/PluginEditor.cpp
-        Source/PluginEditor.h)
-
-  target_compile_definitions(${target_name}
-    PRIVATE
-      AIMS_INSTRUMENT_FLAVOR=${flavor_code}
-      AIMS_HAS_TR909_IMAGE=${AIMS_HAS_TR909_IMAGE}
-      AIMS_OPEN_INSTRUMENT_SAMPLES_PATH="${AIMS_OPEN_INSTRUMENT_SAMPLES_EFFECTIVE_LIBRARY_DIR}"
-      AIMS_PIANO_LIBRARY_PATH="${AIMS_PIANO_EFFECTIVE_LIBRARY_DIR}"
-      AIMS_VEC1_LIBRARY_PATH="${AIMS_VEC1_EFFECTIVE_LIBRARY_DIR}"
-      AIMS_REPO_ROOT_PATH="${AIMS_REPO_ROOT}"
-    PUBLIC
-      JUCE_WEB_BROWSER=0
-      JUCE_USE_CURL=0
-      JUCE_VST3_CAN_REPLACE_VST2=0)
-
-  target_link_libraries(${target_name}
-      PRIVATE
-        AIMusicStudioVirusAssets
-        juce::juce_audio_utils
-        juce::juce_dsp
-      PUBLIC
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_lto_flags
-        juce::juce_recommended_warning_flags)
-endfunction()
-
-function(add_ai_music_fx_vst3 target_name product_name plugin_code flavor_code bundle_id)
-  juce_add_plugin(${target_name}
-      COMPANY_NAME "AI Music Studio"
-      BUNDLE_ID ${bundle_id}
-      IS_SYNTH FALSE
-      NEEDS_MIDI_INPUT FALSE
-      NEEDS_MIDI_OUTPUT FALSE
-      IS_MIDI_EFFECT FALSE
-      EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-      COPY_PLUGIN_AFTER_BUILD FALSE
-      PLUGIN_MANUFACTURER_CODE AIms
-      PLUGIN_CODE ${plugin_code}
-      FORMATS VST3 Standalone
-      PRODUCT_NAME "${product_name}")
-
-  juce_generate_juce_header(${target_name})
-
-  target_sources(${target_name}
-      PRIVATE
-        Source/PluginProcessor.cpp
-        Source/PluginProcessor.h
-        Source/PluginEditor.cpp
-        Source/PluginEditor.h)
-
-  target_compile_definitions(${target_name}
-    PRIVATE
-      AIMS_INSTRUMENT_FLAVOR=${flavor_code}
-      AIMS_HAS_TR909_IMAGE=${AIMS_HAS_TR909_IMAGE}
-      AIMS_OPEN_INSTRUMENT_SAMPLES_PATH="${AIMS_OPEN_INSTRUMENT_SAMPLES_EFFECTIVE_LIBRARY_DIR}"
-      AIMS_PIANO_LIBRARY_PATH="${AIMS_PIANO_EFFECTIVE_LIBRARY_DIR}"
-      AIMS_VEC1_LIBRARY_PATH="${AIMS_VEC1_EFFECTIVE_LIBRARY_DIR}"
-      AIMS_REPO_ROOT_PATH="${AIMS_REPO_ROOT}"
-    PUBLIC
-      JUCE_WEB_BROWSER=0
-      JUCE_USE_CURL=0
-      JUCE_VST3_CAN_REPLACE_VST2=0)
-
-  target_link_libraries(${target_name}
-      PRIVATE
-        AIMusicStudioVirusAssets
-        juce::juce_audio_utils
-        juce::juce_dsp
-      PUBLIC
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_lto_flags
-        juce::juce_recommended_warning_flags)
-
-  if(MSVC AND TARGET ${target_name}_Standalone)
-    # MSVC emits a standalone-only false positive from JUCE sources for C4702.
-    target_compile_options(${target_name}_Standalone PRIVATE /wd4702)
+# Link a separate, self-contained set of recorded keys into each acoustic
+# instrument. Targets without a recording set have no additional dependencies.
+function(mutagen_recordings destination variant)
+  set(bank "${CMAKE_CURRENT_SOURCE_DIR}/Source/Recitals/${variant}/Recital.mtg")
+  if(EXISTS "${bank}")
+    set(asset "${variant}Recitals")
+    if(NOT TARGET ${asset})
+      juce_add_binary_data(${asset} HEADER_NAME MutagenRecitals.h
+          NAMESPACE MutagenRecitals SOURCES "${bank}")
+      set_target_properties(${asset} PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+    endif()
+    target_compile_definitions(${destination} PRIVATE MUTAGEN_RECORDED_VOICES=1)
+    target_link_libraries(${destination} PRIVATE ${asset})
   endif()
 endfunction()
 
-function(add_ai_music_screenshot_exporter target_name product_name flavor_code)
-  set(exporter_target "${target_name}ScreenshotExporter")
-
-  juce_add_console_app(${exporter_target}
-      PRODUCT_NAME "${product_name} Screenshot Exporter")
-
-  juce_generate_juce_header(${exporter_target})
-
-  target_sources(${exporter_target}
-      PRIVATE
-        tools/ScreenshotExporterMain.cpp
-        Source/PluginProcessor.cpp
-        Source/PluginProcessor.h
-        Source/PluginEditor.cpp
-        Source/PluginEditor.h)
-
-  target_compile_definitions(${exporter_target}
-    PRIVATE
+function(aims_configure_processor target_name instrument flavor_code)
+  target_sources(${target_name} PRIVATE
+      ${AIMS_SOURCE_DIR}/PluginProcessor.cpp
+      ${AIMS_SOURCE_DIR}/PluginProcessor.h
+      ${AIMS_SOURCE_DIR}/PluginEditor.cpp
+      ${AIMS_SOURCE_DIR}/PluginEditor.h)
+  target_compile_definitions(${target_name} PRIVATE
       AIMS_INSTRUMENT_FLAVOR=${flavor_code}
       AIMS_HAS_TR909_IMAGE=${AIMS_HAS_TR909_IMAGE}
       AIMS_OPEN_INSTRUMENT_SAMPLES_PATH="${AIMS_OPEN_INSTRUMENT_SAMPLES_EFFECTIVE_LIBRARY_DIR}"
       AIMS_PIANO_LIBRARY_PATH="${AIMS_PIANO_EFFECTIVE_LIBRARY_DIR}"
-      AIMS_VEC1_LIBRARY_PATH="${AIMS_VEC1_EFFECTIVE_LIBRARY_DIR}"
       AIMS_REPO_ROOT_PATH="${AIMS_REPO_ROOT}"
-      JucePlugin_Name="${product_name}"
+    PUBLIC
       JUCE_WEB_BROWSER=0
-      JUCE_USE_CURL=0)
-
-  target_link_libraries(${exporter_target}
-      PRIVATE
-        AIMusicStudioVirusAssets
-        juce::juce_audio_processors
-        juce::juce_audio_utils
-        juce::juce_dsp
-      PUBLIC
-        juce::juce_recommended_config_flags
-        juce::juce_recommended_lto_flags
-        juce::juce_recommended_warning_flags)
+      JUCE_USE_CURL=0
+      JUCE_VST3_CAN_REPLACE_VST2=0)
+  target_link_libraries(${target_name}
+      PRIVATE AIMusicStudioVirusAssets juce::juce_audio_utils juce::juce_dsp
+      PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags
+             juce::juce_recommended_warning_flags)
+  if(AIMS_CLASSIC_PACK)
+    target_compile_definitions(${target_name} PRIVATE AIMS_VEC1_LIBRARY_PATH="${AIMS_VEC1_EFFECTIVE_LIBRARY_DIR}")
+  else()
+    mutagen_recordings(${target_name} ${instrument})
+    if(instrument STREQUAL "AISampler")
+      target_link_libraries(${target_name} PRIVATE MutagenSessionAssets)
+    elseif(instrument STREQUAL "AIVEC1DrumPads")
+      target_link_libraries(${target_name} PRIVATE MutagenMachineAssets)
+    endif()
+  endif()
 endfunction()
 
+function(aims_plugin target_name product_name plugin_code flavor_code bundle_id synth)
+  juce_add_plugin(${target_name}
+      COMPANY_NAME "AI Music Studio"
+      BUNDLE_ID ${bundle_id}
+      IS_SYNTH ${synth}
+      NEEDS_MIDI_INPUT ${synth}
+      NEEDS_MIDI_OUTPUT FALSE
+      IS_MIDI_EFFECT FALSE
+      EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+      COPY_PLUGIN_AFTER_BUILD FALSE
+      PLUGIN_MANUFACTURER_CODE AIms
+      PLUGIN_CODE ${plugin_code}
+      FORMATS ${AIMS_FORMATS}
+      PRODUCT_NAME "${product_name}")
+
+  juce_generate_juce_header(${target_name})
+  aims_configure_processor(${target_name} ${target_name} ${flavor_code})
+  if(MSVC AND TARGET ${target_name}_Standalone)
+    target_compile_options(${target_name}_Standalone PRIVATE /wd4702)
+  endif()
+
+  if(AIMS_BUILD_SCREENSHOT_EXPORTERS AND synth)
+    set(exporter "${target_name}ScreenshotExporter")
+    juce_add_console_app(${exporter} PRODUCT_NAME "${product_name} Screenshot Exporter")
+    juce_generate_juce_header(${exporter})
+    target_sources(${exporter} PRIVATE ${AIMS_EXPORTER})
+    target_compile_definitions(${exporter} PRIVATE JucePlugin_Name="${product_name}")
+    target_link_libraries(${exporter} PRIVATE juce::juce_audio_processors)
+    aims_configure_processor(${exporter} ${target_name} ${flavor_code})
+  endif()
+endfunction()
+
+function(add_ai_music_vst3 target_name product_name plugin_code flavor_code bundle_id)
+  aims_plugin(${target_name} "${product_name}" ${plugin_code} ${flavor_code} ${bundle_id} TRUE)
+endfunction()
+
+if(AIMS_CLASSIC_PACK)
+  include(cmake/ClassicPack.cmake)
+else()
+# Mutagen's host and installer tools read these declarations to build the roster.
 add_ai_music_vst3(VirusSynth "Virus Synth" AdvS 0 com.aimusicstudio.virussynth)
-add_ai_music_vst3(AIDrumMachine "AI 909 Drum Machine" ADrm 1 com.aimusicstudio.aidrummachine)
+add_ai_music_vst3(AIDrumMachine "AI Drum Machine" ADrm 1 com.aimusicstudio.aidrummachine)
 add_ai_music_vst3(AIBassSynth "AI Bass Synth" ABas 2 com.aimusicstudio.aibasssynth)
+add_ai_music_vst3(AIStringSynth "AI String Synth" AStr 3 com.aimusicstudio.aistringsynth)
 add_ai_music_vst3(AILeadSynth "AI Lead Synth" ALed 4 com.aimusicstudio.aileadsynth)
 add_ai_music_vst3(AIPadSynth "AI Pad Synth" APad 5 com.aimusicstudio.aipadsynth)
 add_ai_music_vst3(AIPluckSynth "AI Pluck Synth" APlk 6 com.aimusicstudio.aiplucksynth)
 add_ai_music_vst3(AISampler "AI Sampler" ASmp 7 com.aimusicstudio.aisampler)
+add_ai_music_vst3(AI808Machine "AI 808 Machine" A808 8 com.aimusicstudio.ai808machine)
+add_ai_music_vst3(AITB303 "AI TB303" ATB3 9 com.aimusicstudio.aitb303)
 add_ai_music_vst3(AIVEC1DrumPads "AI VEC1 Drum Pads" AVPD 10 com.aimusicstudio.aivec1drumpads)
 add_ai_music_vst3(AIPiano "AI Piano" AIPn 11 com.aimusicstudio.aipiano)
 add_ai_music_vst3(AIStrings "AI Strings" AISe 12 com.aimusicstudio.aistrings)
@@ -241,45 +204,21 @@ add_ai_music_vst3(AIFlute "AI Flute" AIFt 14 com.aimusicstudio.aiflute)
 add_ai_music_vst3(AISaxophone "AI Saxophone" AISx 15 com.aimusicstudio.aisaxophone)
 add_ai_music_vst3(AIBassGuitar "AI Bass Guitar" AIBG 16 com.aimusicstudio.aibassguitar)
 add_ai_music_vst3(AIOrgan "AI Organ" AIOr 17 com.aimusicstudio.aiorgan)
-add_ai_music_fx_vst3(AIDelay "AI Delay" ADly 100 com.aimusicstudio.aidelay)
-add_ai_music_fx_vst3(AIReverb "AI Reverb" ARvb 101 com.aimusicstudio.aireverb)
-add_ai_music_fx_vst3(AIChorus "AI Chorus" ACho 102 com.aimusicstudio.aichorus)
-add_ai_music_fx_vst3(AIFlanger "AI Flanger" AFlg 103 com.aimusicstudio.aiflanger)
-add_ai_music_fx_vst3(AIPhaser "AI Phaser" APhs 104 com.aimusicstudio.aiphaser)
-add_ai_music_fx_vst3(AIOverdrive "AI Overdrive" AOvd 105 com.aimusicstudio.aioverdrive)
-add_ai_music_fx_vst3(AIDistortion "AI Distortion" ADst 106 com.aimusicstudio.aidistortion)
-add_ai_music_fx_vst3(AICompressor "AI Compressor" ACmp 107 com.aimusicstudio.aicompressor)
-add_ai_music_fx_vst3(AIAmpEmulator "AI Amp Emulator" AAmp 108 com.aimusicstudio.aiampemulator)
-add_ai_music_fx_vst3(AIBitCrusher "AI Bit Crusher" ABtc 109 com.aimusicstudio.aibitcrusher)
-add_ai_music_fx_vst3(AIRhythmGate "AI Rhythm Gate" ARgt 110 com.aimusicstudio.airhythmgate)
-add_ai_music_fx_vst3(AIGraphicEQ "AI Graphic EQ" AGEq 111 com.aimusicstudio.aigraphiceq)
-add_ai_music_fx_vst3(AIParametricEQ "AI Parametric EQ" APEq 112 com.aimusicstudio.aiparametriceq)
-
-if(AIMS_BUILD_SCREENSHOT_EXPORTERS)
-  add_ai_music_screenshot_exporter(VirusSynth "Virus Synth" 0)
-  add_ai_music_screenshot_exporter(AIDrumMachine "AI 909 Drum Machine" 1)
-  add_ai_music_screenshot_exporter(AIBassSynth "AI Bass Synth" 2)
-  add_ai_music_screenshot_exporter(AILeadSynth "AI Lead Synth" 4)
-  add_ai_music_screenshot_exporter(AIPadSynth "AI Pad Synth" 5)
-  add_ai_music_screenshot_exporter(AIPluckSynth "AI Pluck Synth" 6)
-  add_ai_music_screenshot_exporter(AISampler "AI Sampler" 7)
-  add_ai_music_screenshot_exporter(AIVEC1DrumPads "AI VEC1 Drum Pads" 10)
-  add_ai_music_screenshot_exporter(AIPiano "AI Piano" 11)
-  add_ai_music_screenshot_exporter(AIStrings "AI Strings" 12)
-  add_ai_music_screenshot_exporter(AIViolin "AI Violin" 13)
-  add_ai_music_screenshot_exporter(AIFlute "AI Flute" 14)
-  add_ai_music_screenshot_exporter(AISaxophone "AI Saxophone" 15)
-  add_ai_music_screenshot_exporter(AIBassGuitar "AI Bass Guitar" 16)
-  add_ai_music_screenshot_exporter(AIOrgan "AI Organ" 17)
+add_ai_music_vst3(AIBrass "AI Brass" AIBr 18 com.aimusicstudio.aibrass)
+add_ai_music_vst3(AIMallets "AI Mallets" AIMl 19 com.aimusicstudio.aimallets)
+add_ai_music_vst3(AIChoir "AI Choir" AICh 20 com.aimusicstudio.aichoir)
+add_ai_music_vst3(AIReeds "AI Reeds" AIRd 21 com.aimusicstudio.aireeds)
+add_ai_music_vst3(AIHarp "AI Harp" AIHp 22 com.aimusicstudio.aiharp)
+add_ai_music_vst3(AIElectricPiano "AI Electric Piano" AIEp 23 com.aimusicstudio.aielectricpiano)
+add_ai_music_vst3(AIUprightBass "AI Upright Bass" AIUb 24 com.aimusicstudio.aiuprightbass)
 endif()
 
-if(EXISTS "${AIMS_VEC1_EFFECTIVE_LIBRARY_DIR}")
+if(EXISTS "${AIMS_VEC1_LIBRARY_DIR}")
   add_custom_command(TARGET AIVEC1DrumPads_VST3 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E echo "Bundling VEC1 sample library into AI VEC1 Drum Pads.vst3"
-    COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:AIVEC1DrumPads_VST3>/../../Resources"
     COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:AIVEC1DrumPads_VST3>/../Resources/VEC1"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${AIMS_VEC1_EFFECTIVE_LIBRARY_DIR}"
+            "${AIMS_VEC1_LIBRARY_DIR}"
             "$<TARGET_FILE_DIR:AIVEC1DrumPads_VST3>/../Resources/VEC1"
     VERBATIM)
 endif()

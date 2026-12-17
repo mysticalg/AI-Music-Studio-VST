@@ -25,12 +25,12 @@ jobs:
       - name: Clone JUCE
         shell: bash
         run: |
-          git clone --depth 1 https://github.com/juce-framework/JUCE.git JUCE
+          git clone --branch 8.0.15 --depth 1 https://github.com/juce-framework/JUCE.git JUCE
 
       - name: Configure CMake
         shell: bash
         run: |
-          cmake -S . -B build -DJUCE_DIR="${GITHUB_WORKSPACE}/JUCE"
+          cmake -S . -B build -DAIMS_CLASSIC_PACK=ON -DJUCE_DIR="${GITHUB_WORKSPACE}/JUCE"
 
       - name: Build Release
         shell: bash
@@ -58,11 +58,11 @@ jobs:
 
       - name: Clone JUCE
         run: |
-          git clone --depth 1 https://github.com/juce-framework/JUCE.git JUCE
+          git clone --branch 8.0.15 --depth 1 https://github.com/juce-framework/JUCE.git JUCE
 
       - name: Configure CMake
         run: |
-          cmake -S . -B build-macos -DJUCE_DIR="${GITHUB_WORKSPACE}/JUCE" -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build-macos -DAIMS_CLASSIC_PACK=ON -DJUCE_DIR="${GITHUB_WORKSPACE}/JUCE" -DCMAKE_BUILD_TYPE=Release
 
       - name: Build Release
         run: |

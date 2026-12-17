@@ -1,5252 +1,1287 @@
 #include "PluginEditor.h"
-#include <BinaryData.h>
+#include "ConsoleHardware.h"
+#include "FrameClock.h"
+#include "ToneFiles.h"
 
 namespace
 {
-juce::String normalizedPluginName (const AdvancedVSTiAudioProcessor& processor)
+using namespace juce;
+using Processor = AdvancedVSTiAudioProcessor;
+using Rect = Rectangle<int>;
+using State = AudioProcessorValueTreeState;
+
+const Colour canvas (0xff101419), panel (0xff1c222a), edge (0xff303943), ink (0xfff1f4f6),
+             muted (0xffa7b3bf), dark (0xff10151b), soft (0xff29323c);
+
+Font type (float h, bool bold = false)
 {
-    return processor.getName().trim().toLowerCase();
+    return Font (FontOptions ("Segoe UI", h, bold ? Font::bold : Font::plain));
 }
 
-bool isAcousticStringsPluginName (const juce::String& name)
+void drawCaption (Graphics& g, Rect area, const String& str, float h, Colour colour,
+           Justification pos = Justification::centredLeft, bool bold = false)
 {
-    return name.contains ("ai strings");
+    g.setColour (colour);
+    g.setFont (type (h, bold));
+    g.drawText (str, area, pos, true);
 }
 
-int scaledInt (float value, float scale)
+void sheet (Graphics& g, Rect area, Colour fill, Colour border, float radius = 7.0f)
 {
-    return juce::roundToInt (value * scale);
-}
-
-float scaledFloat (float value, float scale)
-{
-    return value * scale;
-}
-
-float clamp01 (float value)
-{
-    return juce::jlimit (0.0f, 1.0f, value);
-}
-
-float normalizedRange (float value, float minimum, float maximum)
-{
-    if (maximum <= minimum)
-        return 0.0f;
-
-    return clamp01 ((value - minimum) / (maximum - minimum));
-}
-
-juce::Point<float> plotPoint (juce::Rectangle<float> bounds, float xNorm, float yNorm)
-{
-    return {
-        juce::jmap (clamp01 (xNorm), bounds.getX(), bounds.getRight()),
-        juce::jmap (clamp01 (yNorm), bounds.getBottom(), bounds.getY())
-    };
-}
-
-float logFrequencyNorm (float frequencyHz, float minimumHz = 40.0f, float maximumHz = 16000.0f)
-{
-    const auto safeFrequency = juce::jlimit (minimumHz, maximumHz, frequencyHz);
-    const auto minLog = std::log (minimumHz);
-    const auto maxLog = std::log (maximumHz);
-    return clamp01 (static_cast<float> ((std::log (safeFrequency) - minLog) / (maxLog - minLog)));
-}
-
-bool isGraphicEqPluginName (const juce::String& name)
-{
-    return name.contains ("graphic eq");
-}
-
-bool isParametricEqPluginName (const juce::String& name)
-{
-    return name.contains ("parametric eq");
-}
-
-bool isEqPluginName (const juce::String& name)
-{
-    return isGraphicEqPluginName (name) || isParametricEqPluginName (name);
-}
-
-int graphicEqBandCountForModeIndex (int modeIndex)
-{
-    static constexpr std::array<int, 5> bandCounts { 3, 6, 12, 24, 48 };
-    return bandCounts[static_cast<size_t> (juce::jlimit (0, static_cast<int> (bandCounts.size()) - 1, modeIndex))];
-}
-
-int parametricEqBandCountForModeIndex (int modeIndex)
-{
-    static constexpr std::array<int, 3> bandCounts { 3, 5, 7 };
-    return bandCounts[static_cast<size_t> (juce::jlimit (0, static_cast<int> (bandCounts.size()) - 1, modeIndex))];
-}
-
-float graphicEqBandFrequencyPreview (int activeBandCount, int bandIndex)
-{
-    const auto clampedBandCount = juce::jmax (2, activeBandCount);
-    const auto clampedBandIndex = juce::jlimit (0, clampedBandCount - 1, bandIndex);
-    const auto ratio = std::pow (16000.0 / 40.0, 1.0 / static_cast<double> (clampedBandCount - 1));
-    return static_cast<float> (40.0 * std::pow (ratio, clampedBandIndex));
-}
-
-float graphicEqBandQPreview (int activeBandCount)
-{
-    const auto clampedBandCount = juce::jmax (2, activeBandCount);
-    const auto ratio = std::pow (16000.0 / 40.0, 1.0 / static_cast<double> (clampedBandCount - 1));
-    return juce::jlimit (0.45f,
-                         8.0f,
-                         static_cast<float> (std::sqrt (ratio) / juce::jmax (0.001, ratio - 1.0)));
-}
-
-juce::String formatEqFrequencyLabel (float frequencyHz)
-{
-    if (frequencyHz >= 1000.0f)
-    {
-        const auto kilohertz = frequencyHz / 1000.0f;
-        return juce::String (kilohertz, kilohertz < 10.0f ? 1 : 0) + "k";
-    }
-
-    return juce::String (juce::roundToInt (frequencyHz));
-}
-
-juce::dsp::IIR::Coefficients<float>::Ptr makeGraphicEqPreviewCoefficient (int bandIndex,
-                                                                          int activeBandCount,
-                                                                          float gainDb,
-                                                                          double sampleRate)
-{
-    const auto frequency = graphicEqBandFrequencyPreview (activeBandCount, bandIndex);
-    const auto gain = juce::Decibels::decibelsToGain (gainDb);
-    const auto q = graphicEqBandQPreview (activeBandCount);
-
-    if (bandIndex == 0)
-        return juce::dsp::IIR::Coefficients<float>::makeLowShelf (sampleRate, frequency, 0.707f, gain);
-    if (bandIndex == activeBandCount - 1)
-        return juce::dsp::IIR::Coefficients<float>::makeHighShelf (sampleRate, frequency, 0.707f, gain);
-    return juce::dsp::IIR::Coefficients<float>::makePeakFilter (sampleRate, frequency, q, gain);
-}
-
-juce::dsp::IIR::Coefficients<float>::Ptr makeParametricEqPreviewCoefficient (float frequencyHz,
-                                                                             float q,
-                                                                             float gainDb,
-                                                                             double sampleRate)
-{
-    return juce::dsp::IIR::Coefficients<float>::makePeakFilter (sampleRate,
-                                                                juce::jlimit (20.0f, 20000.0f, frequencyHz),
-                                                                juce::jlimit (0.3f, 12.0f, q),
-                                                                juce::Decibels::decibelsToGain (gainDb));
-}
-
-float previewLfoValue (int shape, float phase)
-{
-    const auto wrapped = phase - std::floor (phase);
-    if (shape == 1)
-        return 1.0f - 4.0f * std::abs (wrapped - 0.5f);
-    if (shape == 2)
-        return 2.0f * wrapped - 1.0f;
-    if (shape == 3)
-    {
-        const auto hashed = std::sin ((wrapped + 1.0f) * 12345.6789f) * 43758.5453f;
-        return 2.0f * (hashed - std::floor (hashed)) - 1.0f;
-    }
-    if (shape == 4)
-        return wrapped < 0.5f ? 1.0f : -1.0f;
-    return std::sin (juce::MathConstants<float>::twoPi * wrapped);
-}
-
-float previewSaturate (float value, int saturationType, float drive)
-{
-    const auto driven = value * drive;
-
-    switch (juce::jlimit (0, 3, saturationType))
-    {
-        case 1:
-            return std::tanh (driven * 0.92f) * 0.94f;
-        case 2:
-            return std::atan (driven * 1.35f) * 0.78f;
-        case 3:
-        {
-            const auto folded = std::abs (std::fmod (driven + 1.0f, 4.0f) - 2.0f) - 1.0f;
-            return std::tanh (folded * 1.05f) * 0.9f;
-        }
-        default:
-            return std::tanh (driven) * 0.94f;
-    }
-}
-
-juce::String buildControlTooltip (const juce::String& title, const juce::String& hint)
-{
-    if (hint.isEmpty())
-        return title;
-    return title + "\n" + hint;
-}
-
-juce::String humanizeVirusControlKey (const juce::String& key)
-{
-    juce::String result;
-    juce::juce_wchar previous = 0;
-
-    for (int index = 0; index < key.length(); ++index)
-    {
-        const auto current = key[index];
-        const bool currentUpper = juce::CharacterFunctions::isUpperCase (current);
-        const bool currentDigit = juce::CharacterFunctions::isDigit (current);
-        const bool previousLower = previous != 0 && juce::CharacterFunctions::isLowerCase (previous);
-        const bool previousDigit = previous != 0 && juce::CharacterFunctions::isDigit (previous);
-
-        if (index > 0 && ((currentUpper && (previousLower || previousDigit)) || (currentDigit && ! previousDigit)))
-            result << ' ';
-
-        result << current;
-        previous = current;
-    }
-
-    const std::array<std::pair<const char*, const char*>, 12> replacements {{
-        { "Arp", "ARP" },
-        { "Osc", "OSC" },
-        { "Lfo", "LFO" },
-        { "Fx", "FX" },
-        { "Fm", "FM" },
-        { "Eq", "EQ" },
-        { "Lp", "LP" },
-        { "Hp", "HP" },
-        { "Bp", "BP" },
-        { "Bs", "BS" },
-        { "Sync Panel", "Sync" },
-        { "Mode Lp", "Mode LP" }
-    }};
-
-    for (const auto& [from, to] : replacements)
-        result = result.replace (from, to, true);
-
-    return result.trim();
-}
-
-constexpr int kVirusTemplateWidth = 1045;
-constexpr int kVirusTemplateHeight = 452;
-constexpr int kVirusKnobWidth = 50;
-constexpr int kVirusKnobHeight = 62;
-constexpr int kVirusSliderBottomTrim = 13;
-constexpr int kVirusChoiceHeight = 22;
-constexpr int kVirusToggleSize = 16;
-constexpr int kVirusSquareButtonSize = 33;
-constexpr int kVirusKeyboardExtraHeight = 72;
-constexpr int kStandaloneKeyboardExtraHeight = 92;
-
-constexpr int kFixedInstrumentWidth = 1040;
-constexpr int kFixedInstrumentOuterPadding = 24;
-constexpr int kFixedInstrumentHeroHeight = 96;
-constexpr int kFixedInstrumentFxHeroHeight = 84;
-constexpr int kFixedInstrumentHeroGap = 18;
-constexpr int kFixedInstrumentFxHeroGap = 14;
-constexpr int kFixedInstrumentFxVisualizerHeight = 184;
-constexpr int kFixedInstrumentFxVisualizerGap = 20;
-constexpr int kGraphicEqVisualizerHeight = 286;
-constexpr int kGraphicEqControlAreaHeight = 214;
-constexpr int kParametricEqVisualizerHeight = 286;
-constexpr int kParametricEqControlAreaHeight = 248;
-constexpr int kFixedInstrumentChoiceWidth = 236;
-constexpr int kFixedInstrumentChoiceHeight = 82;
-constexpr int kFixedInstrumentChoiceGap = 16;
-constexpr int kFixedInstrumentChoiceBottomGap = 26;
-constexpr int kFixedInstrumentLabelWidth = 112;
-constexpr int kFixedInstrumentKnobVisualGap = 30;
-constexpr int kFixedInstrumentKnobRowHeight = 112;
-constexpr int kFixedInstrumentKnobRowGap = 20;
-constexpr int kFixedInstrumentBottomPadding = 32;
-constexpr int kFixedDrumMachineWidth = 1280;
-constexpr int kFixedDrumHeroHeight = 74;
-constexpr int kFixedDrumHeroGap = 10;
-constexpr int kFixedDrumChoiceWidth = 210;
-constexpr int kFixedDrumChoiceHeight = 56;
-constexpr int kFixedDrumChoiceGap = 12;
-constexpr int kFixedDrumChoiceBottomGap = 12;
-constexpr int kFixedDrumSectionHeight = 82;
-constexpr int kFixedDrumSectionGap = 12;
-constexpr int kFixedDrumSectionRowGap = 10;
-constexpr int kFixedDrumKnobWidth = 40;
-constexpr int kFixedDrumKnobHeight = 50;
-constexpr int kFixedDrumKnobCellWidth = 74;
-constexpr int kFixedDrumKnobGap = 8;
-constexpr int kFixedDrumKnobVisualGap = 18;
-constexpr int kFixedDrumSectionPaddingX = 8;
-constexpr int kFixedDrumSectionPaddingTop = 14;
-constexpr int kFixedDrumSectionPaddingBottom = 8;
-constexpr int kFixedDrumLabelWidth = 74;
-constexpr int kFixedDrumSliderBottomTrim = 3;
-
-int nativeFxVisualizerHeightForPluginName (const juce::String& name)
-{
-    if (isGraphicEqPluginName (name))
-        return kGraphicEqVisualizerHeight;
-    if (isParametricEqPluginName (name))
-        return kParametricEqVisualizerHeight;
-    return kFixedInstrumentFxVisualizerHeight;
-}
-
-int eqControlAreaHeightForPluginName (const juce::String& name)
-{
-    if (isGraphicEqPluginName (name))
-        return kGraphicEqControlAreaHeight;
-    if (isParametricEqPluginName (name))
-        return kParametricEqControlAreaHeight;
-    return 0;
-}
-
-int fixedDrumKnobRowWidth (int knobCount)
-{
-    if (knobCount <= 0)
-        return 0;
-
-    return (knobCount * kFixedDrumKnobWidth)
-           + ((knobCount - 1) * kFixedDrumKnobVisualGap);
-}
-
-int fixedDrumSectionWidth (int knobCount)
-{
-    if (knobCount <= 0)
-        return 0;
-
-    return (kFixedDrumSectionPaddingX * 2)
-           + fixedDrumKnobRowWidth (knobCount);
-}
-
-int fixedInstrumentKnobRowWidth (int knobCount)
-{
-    if (knobCount <= 0)
-        return 0;
-
-    return (knobCount * kVirusKnobWidth)
-           + ((knobCount - 1) * kFixedInstrumentKnobVisualGap);
-}
-
-int fixedInstrumentKnobColumns (int knobCount, bool forceSingleRow = false)
-{
-    if (knobCount <= 0)
-        return 1;
-
-    if (forceSingleRow)
-        return knobCount;
-
-    return juce::jmin (8, knobCount);
-}
-
-const std::array<juce::String, 5> kVirusModLeftTargetLabels { "OSC 1", "OSC 2/3", "PW", "RESO", "FLT GAIN" };
-const std::array<juce::String, 6> kVirusModRightTargetLabels { "CUTOFF 1", "CUTOFF 2", "SHAPE", "FM AMT", "PAN", "ASSIGN" };
-const std::array<juce::String, 11> kVirusModDestinationLabels {
-    "OSC 1", "OSC 2/3", "PW", "RESO", "FLT GAIN",
-    "CUTOFF 1", "CUTOFF 2", "SHAPE", "FM AMT", "PAN", "ASSIGN"
-};
-const std::array<juce::String, 5> kVirusUpperFxLabels { "DELAY", "REVERB", "LOW EQ", "MID EQ", "HIGH EQ" };
-const std::array<juce::String, 5> kVirusLowerFxLabels { "DISTORTION", "CHARACTER", "CHORUS", "PHASER", "OTHERS" };
-
-juce::String virusLowerFxAlgorithmLabel (int fxTypeIndex)
-{
-    switch (fxTypeIndex)
-    {
-        case 1: return "DISTORTION";
-        case 2: return "CHARACTER";
-        case 3: return "CHORUS";
-        case 4: return "PHASER";
-        case 5: return "FLANGER";
-        case 6: return "RING MOD";
-        case 7: return "FREQ SHIFT";
-        default: return "OFF";
-    }
-}
-
-struct VirusPresetDisplayInfo
-{
-    juce::String bankLabel;
-    juce::String slotLabel;
-    juce::String categoryCode;
-    juce::String descriptorA;
-    juce::String descriptorB;
-    juce::String descriptorC;
-};
-
-VirusPresetDisplayInfo virusPresetDisplayInfo (const AdvancedVSTiAudioProcessor& processor,
-                                              const juce::String& presetName,
-                                              int presetIndex,
-                                              int totalPrograms)
-{
-    if (const auto metadata = processor.getVirusPresetMetadata (presetIndex); metadata.imported)
-        return { metadata.bankLabel, metadata.slotLabel, metadata.categoryCode, metadata.descriptorA, metadata.descriptorB, metadata.descriptorC };
-
-    const auto normalized = presetName.toLowerCase();
-    const auto bankLetter = static_cast<juce_wchar> ('A' + juce::jlimit (0, 25, presetIndex / 128));
-    juce::ignoreUnused (totalPrograms);
-
-    VirusPresetDisplayInfo info;
-    info.bankLabel = "RAM-" + juce::String::charToString (bankLetter);
-    info.slotLabel = juce::String ((presetIndex % 128) + 1).paddedLeft ('0', 3);
-
-    if (normalized.contains ("pad"))
-        return { info.bankLabel, info.slotLabel, "PAD", "ATMOS", "WARM", "WIDE" };
-    if (normalized.contains ("lead"))
-        return { info.bankLabel, info.slotLabel, "LEAD", "SOLO", "EDGE", "FOCUS" };
-    if (normalized.contains ("bass"))
-        return { info.bankLabel, info.slotLabel, "BASS", "SUB", "PUNCH", "DRIVE" };
-    if (normalized.contains ("arp") || normalized.contains ("seq"))
-        return { info.bankLabel, info.slotLabel, "SEQ", "MOTION", "RHYTHM", "STEP" };
-    if (normalized.contains ("sweep") || normalized.contains ("ufo"))
-        return { info.bankLabel, info.slotLabel, "FX", "SWEEP", "SPACE", "MOTION" };
-    if (normalized.contains ("pluck") || normalized.contains ("zipp"))
-        return { info.bankLabel, info.slotLabel, "PLUCK", "ATTACK", "BRIGHT", "SHORT" };
-    if (normalized.contains ("square"))
-        return { info.bankLabel, info.slotLabel, "CLASSIC", "SQUARE", "BRIGHT", "VINTAGE" };
-    if (normalized.contains ("saw"))
-        return { info.bankLabel, info.slotLabel, "CLASSIC", "SAW", "BRIGHT", "STACK" };
-    if (normalized.contains ("fm"))
-        return { info.bankLabel, info.slotLabel, "DIGI", "FM", "GLASS", "METAL" };
-    if (normalized.contains ("poly"))
-        return { info.bankLabel, info.slotLabel, "POLY", "STACK", "GLOSS", "WIDE" };
-    if (normalized.contains ("mono"))
-        return { info.bankLabel, info.slotLabel, "MONO", "FOCUS", "DRIVE", "LEGATO" };
-
-    return { info.bankLabel, info.slotLabel, "SYNTH", "CUSTOM", "VIRUS", "USER" };
-}
-
-juce::String virusLfoEnableParamId (int index)
-{
-    switch (juce::jlimit (0, 2, index))
-    {
-        case 1: return "LFO2ENABLE";
-        case 2: return "LFO3ENABLE";
-        default: return "LFO1ENABLE";
-    }
-}
-
-juce::String virusLfoShapeParamId (int index)
-{
-    switch (juce::jlimit (0, 2, index))
-    {
-        case 1: return "LFO2SHAPE";
-        case 2: return "LFO3SHAPE";
-        default: return "LFO1SHAPE";
-    }
-}
-
-juce::String virusLfoEnvModeParamId (int index)
-{
-    switch (juce::jlimit (0, 2, index))
-    {
-        case 1: return "LFO2ENVMODE";
-        case 2: return "LFO3ENVMODE";
-        default: return "LFO1ENVMODE";
-    }
-}
-
-juce::String virusLfoRateParamId (int index)
-{
-    switch (juce::jlimit (0, 2, index))
-    {
-        case 1: return "LFO2RATE";
-        case 2: return "RHYTHMGATE_RATE";
-        default: return "LFO1RATE";
-    }
-}
-
-juce::String virusLfoAmountParamId (int index)
-{
-    switch (juce::jlimit (0, 2, index))
-    {
-        case 1: return "LFO2AMOUNT";
-        case 2: return "LFO3AMOUNT";
-        default: return "LFO1AMOUNT";
-    }
-}
-
-juce::String virusLfoDestinationParamId (int index)
-{
-    switch (juce::jlimit (0, 2, index))
-    {
-        case 1: return "LFO2DEST";
-        case 2: return "LFO3DEST";
-        default: return "LFO1DEST";
-    }
-}
-
-juce::String virusLfoAssignDestinationParamId (int index)
-{
-    switch (juce::jlimit (0, 2, index))
-    {
-        case 1: return "LFO2ASSIGNDEST";
-        case 2: return "LFO3ASSIGNDEST";
-        default: return "LFO1ASSIGNDEST";
-    }
-}
-
-juce::String virusMatrixSourceParamId (int slotIndex)
-{
-    return "MATRIX" + juce::String (juce::jlimit (0, 5, slotIndex) + 1) + "SOURCE";
-}
-
-juce::String virusMatrixAmountParamId (int slotIndex, int targetIndex)
-{
-    return "MATRIX" + juce::String (juce::jlimit (0, 5, slotIndex) + 1)
-           + "AMOUNT" + juce::String (juce::jlimit (0, 2, targetIndex) + 1);
-}
-
-juce::String virusMatrixDestinationParamId (int slotIndex, int targetIndex)
-{
-    return "MATRIX" + juce::String (juce::jlimit (0, 5, slotIndex) + 1)
-           + "DEST" + juce::String (juce::jlimit (0, 2, targetIndex) + 1);
-}
-
-int virusCombinedDestinationIndex (const std::array<int, 3>& leftIndices,
-                                   const std::array<int, 3>& rightIndices,
-                                   int lfoIndex)
-{
-    const auto clampedIndex = juce::jlimit (0, 2, lfoIndex);
-    const auto left = leftIndices[static_cast<size_t> (clampedIndex)];
-    if (left >= 0)
-        return juce::jlimit (0, static_cast<int> (kVirusModLeftTargetLabels.size()) - 1, left);
-
-    const auto right = rightIndices[static_cast<size_t> (clampedIndex)];
-    if (right >= 0)
-        return static_cast<int> (kVirusModLeftTargetLabels.size())
-               + juce::jlimit (0, static_cast<int> (kVirusModRightTargetLabels.size()) - 1, right);
-
-    return 0;
-}
-
-void setVirusCombinedDestinationIndex (std::array<int, 3>& leftIndices,
-                                       std::array<int, 3>& rightIndices,
-                                       int lfoIndex,
-                                       int destinationIndex)
-{
-    const auto clampedLfo = juce::jlimit (0, 2, lfoIndex);
-    const auto clampedDestination = juce::jlimit (0, static_cast<int> (kVirusModDestinationLabels.size()) - 1, destinationIndex);
-
-    if (clampedDestination < static_cast<int> (kVirusModLeftTargetLabels.size()))
-    {
-        leftIndices[static_cast<size_t> (clampedLfo)] = clampedDestination;
-        rightIndices[static_cast<size_t> (clampedLfo)] = -1;
-    }
-    else
-    {
-        leftIndices[static_cast<size_t> (clampedLfo)] = -1;
-        rightIndices[static_cast<size_t> (clampedLfo)]
-            = clampedDestination - static_cast<int> (kVirusModLeftTargetLabels.size());
-    }
-}
-
-juce::String parameterValueText (juce::AudioProcessorValueTreeState& apvts, const juce::String& paramId)
-{
-    if (auto* parameter = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (paramId)))
-    {
-        if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (parameter))
-        {
-            const auto choiceIndex = juce::jlimit (0, choice->choices.size() - 1, choice->getIndex());
-            return choice->choices[choiceIndex];
-        }
-
-        if (auto* toggle = dynamic_cast<juce::AudioParameterBool*> (parameter))
-            return toggle->get() ? "ON" : "OFF";
-
-        auto text = parameter->getCurrentValueAsText();
-        if (text.isEmpty())
-            text = parameter->getText (parameter->getValue(), 24);
-        return text;
-    }
-
-    return "--";
-}
-
-void setParameterActualValue (juce::AudioProcessorValueTreeState& apvts, const juce::String& paramId, float actualValue)
-{
-    if (auto* parameter = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (paramId)))
-    {
-        const auto legalValue = parameter->getNormalisableRange().snapToLegalValue (actualValue);
-        parameter->beginChangeGesture();
-        parameter->setValueNotifyingHost (parameter->convertTo0to1 (legalValue));
-        parameter->endChangeGesture();
-    }
-}
-
-struct VirusLegend
-{
-    juce::String primary;
-    juce::String secondary;
-    bool accentSecondary = false;
-    int widthPad = 18;
-    int yOffset = -2;
-};
-
-struct VirusGroupChrome
-{
-    juce::String title;
-    juce::Rectangle<float> frame;
-    juce::Rectangle<float> tab;
-};
-
-VirusLegend virusKnobLegend (int index)
-{
-    switch (index)
-    {
-        case 0:  return { "MASTER VOLUME", {}, false, 36, 6 };
-        case 3:  return { "RATE", "LFO CONTOUR", true, 26, 5 };
-        case 7:  return { "WAVE", "SHAPE", false, 12, 5 };
-        case 15: return { "WAVE SELECT/PW", {}, false, 34, 5 };
-        case 8:  return { "SEMITONE", "PORTAMENTO", true, 24, 5 };
-        case 16: return { "DETUNE 2 / 3", "UNISON DETUNE", true, 30, 5 };
-        case 13: return { "FM AMOUNT", "FM MODE", true, 22, -2 };
-        case 9:  return { "OSC BALANCE", "PANORAMA", true, 26, 5 };
-        case 10: return { "SUB OSC VOLUME", "OSC3 VOLUME", true, 30, -2 };
-        case 12: return { "OSC VOLUME", "SATURATION TYPE", true, 30, -2 };
-        case 11: return { "NOISE VOLUME", "RING MODULATOR", true, 30, -2 };
-        case 17: return { "CUTOFF", {}, false, 16, 5 };
-        case 18: return { "RESONANCE", "RESONANCE 2", true, 26, 5 };
-        case 19: return { "ENV AMOUNT", "KEYFOLLOW", true, 24, 5 };
-        case 21: return { "FILTER BALANCE", {}, false, 30, 5 };
-        case 20: return { "CUTOFF 2", {}, false, 18, -2 };
-        case 22: return { "ATTACK", {}, false, 16, -2 };
-        case 23: return { "DECAY", {}, false, 16, -2 };
-        case 24: return { "SUSTAIN", "SUSTAIN SLOPE", true, 18, -2 };
-        case 25: return { "RELEASE", {}, false, 18, -2 };
-        case 26: return { "ATTACK", "PATCH VOLUME", true, 18, -2 };
-        case 27: return { "DECAY", {}, false, 16, -2 };
-        case 28: return { "SUSTAIN", "SUSTAIN SLOPE", true, 18, -2 };
-        case 29: return { "RELEASE", "TEMPO", true, 18, -2 };
-        case 30: return { "VALUE 1", {}, false, 18, -2 };
-        case 31: return { "VALUE 2", {}, false, 18, -2 };
-        case 32: return { "VALUE 3", {}, false, 18, -2 };
-        case 35: return { "SEND", "EQ GAIN", false, 10, -2 };
-        case 36: return { "TIME/COLOR", "EQ FREQ", false, 18, -2 };
-        case 37: return { "FEEDBACK/DAMPING", "EQ Q-FACTOR", false, 18, -2 };
-        case 33: return { "TYPE/MIX", {}, false, 18, -2 };
-        case 34: return { "INTENSITY", {}, false, 18, -2 };
-        default: return {};
-    }
-}
-
-VirusLegend virusButtonLegend (const juce::String& key)
-{
-    if (key == "arpEdit")         return { "EDIT", {}, false, 12, 1 };
-    if (key == "arpOn")           return { "ARP ON", "HOLD", true, 16, 1 };
-    if (key == "matrixSelect")    return { "SELECT", {}, false, 14, 1 };
-    if (key == "modEdit")         return { "EDIT", {}, false, 12, 1 };
-    if (key == "modEnvMode")      return { "ENV MODE", {}, false, 20, 1 };
-    if (key == "modShape")        return { "SHAPE", {}, false, 16, 1 };
-    if (key == "modSelect")       return { "SELECT", {}, false, 14, 1 };
-    if (key == "modAssign")       return { "SELECT", {}, false, 14, 1 };
-    if (key == "modSelectRight")  return { "SELECT", {}, false, 14, 1 };
-    if (key == "oscSelect")       return { "SELECT", {}, false, 14, 1 };
-    if (key == "oscEdit")         return { "EDIT", {}, false, 12, 1 };
-    if (key == "osc3On")          return { "OSC3 ON", {}, false, 18, 1 };
-    if (key == "mono")            return { "MONO", "PANIC", true, 14, 1 };
-    if (key == "syncPanel")       return { "SYNC", {}, false, 14, 1 };
-    if (key == "fxSelectA" || key == "fxSelectB") return { "SELECT", {}, false, 14, 1 };
-    if (key == "fxEditA" || key == "fxEditB")     return { "EDIT", {}, false, 12, 1 };
-    if (key == "displayExit")     return { "EXIT", {}, false, 12, 1 };
-    if (key == "displayTap")      return { "TAP", {}, false, 12, 1 };
-    if (key == "displayEdit")     return { "EDIT", "MULTI EDIT", true, 14, 1 };
-    if (key == "displayConfig")   return { "CONFIG", "REMOTE", true, 18, 1 };
-    if (key == "displayStore")    return { "STORE", "RANDOM", true, 16, 1 };
-    if (key == "displayUndo")     return { "UNDO", "HELP", true, 14, 1 };
-    if (key == "displayShift")    return { "SHIFT", {}, false, 14, 1 };
-    if (key == "displaySearch")   return { "SEARCH", {}, false, 18, 1 };
-    if (key == "part")            return {};
-    if (key == "partLeft")        return {};
-    if (key == "multi")           return { "MULTI", "SEQ MODE", true, 14, 1 };
-    if (key == "single")          return { "SINGLE", "SEQ MODE", true, 16, 1 };
-    if (key == "parameters")      return {};
-    if (key == "parametersNext")  return {};
-    if (key == "valueProgram")    return {};
-    if (key == "valueProgramNext") return {};
-    if (key == "filterEdit")      return { "EDIT", {}, false, 12, 1 };
-    if (key == "filter1Focus")    return { "FLT 1", {}, false, 12, 1 };
-    if (key == "filterMode")      return { "FLT 2", {}, false, 12, 1 };
-    if (key == "filter2Focus")    return {};
-    if (key == "filterSelect")    return {};
-    return {};
-}
-
-std::array<VirusGroupChrome, 9> virusGroupChrome()
-{
-    return {{
-        { "MATRIX",             {  90.0f,  61.0f,  80.0f, 158.0f }, { 103.0f,  49.0f,  57.0f, 14.0f } },
-        { "MODULATORS",         { 171.0f,  61.0f, 220.0f, 158.0f }, { 183.0f,  49.0f,  88.0f, 14.0f } },
-        { "OSCILLATORS",        { 392.0f,  61.0f, 281.0f, 158.0f }, { 404.0f,  49.0f,  96.0f, 14.0f } },
-        { "MIXER",              { 690.0f,  61.0f,  64.0f, 358.0f }, { 696.0f,  49.0f,  52.0f, 14.0f } },
-        { "FILTERS",            { 770.0f,  61.0f, 271.0f, 158.0f }, { 783.0f,  49.0f,  60.0f, 14.0f } },
-        { "FILTER ENVELOPE",    { 770.0f, 239.0f, 270.0f,  80.0f }, { 782.0f, 227.0f, 104.0f, 14.0f } },
-        { "AMPLIFIER ENVELOPE", { 770.0f, 335.0f, 270.0f,  80.0f }, { 782.0f, 323.0f, 126.0f, 14.0f } },
-        { "EFFECTS",            {   8.0f, 239.0f, 300.0f, 172.0f }, {  19.0f, 227.0f,  60.0f, 14.0f } },
-        { "ARP",                {   7.0f, 146.0f,  83.0f,  73.0f }, {  15.0f, 134.0f,  28.0f, 14.0f } }
-    }};
-}
-} // namespace
-
-AdvancedVSTiAudioProcessorEditor::AccentLookAndFeel::AccentLookAndFeel (Theme themeToUse)
-    : theme (std::move (themeToUse))
-{
-    setColour (juce::Slider::thumbColourId, theme.accent);
-    setColour (juce::Slider::rotarySliderOutlineColourId, theme.panelEdge);
-    setColour (juce::Slider::rotarySliderFillColourId, theme.accent);
-    setColour (juce::Slider::trackColourId, theme.accent);
-    setColour (juce::Slider::backgroundColourId, theme.panelEdge.withAlpha (0.85f));
-    setColour (juce::ComboBox::backgroundColourId, theme.panel);
-    setColour (juce::ComboBox::outlineColourId, theme.panelEdge);
-    setColour (juce::ComboBox::textColourId, theme.text);
-}
-
-AdvancedVSTiAudioProcessorEditor::LedToggleButton::LedToggleButton (Theme themeToUse, const juce::String& text, bool latching)
-    : theme (std::move (themeToUse))
-{
-    setButtonText (text);
-    setClickingTogglesState (latching);
-}
-
-void AdvancedVSTiAudioProcessorEditor::LedToggleButton::setScale (float scaleFactor)
-{
-    scale = juce::jlimit (0.7f, 1.6f, scaleFactor);
-    repaint();
-}
-
-void AdvancedVSTiAudioProcessorEditor::LedToggleButton::setVirusIndicatorOnly (bool shouldBeIndicatorOnly)
-{
-    virusIndicatorOnly = shouldBeIndicatorOnly;
-    repaint();
-}
-
-void AdvancedVSTiAudioProcessorEditor::LedToggleButton::setVirusTopLedVisible (bool shouldShowTopLed)
-{
-    virusTopLedVisible = shouldShowTopLed;
-    repaint();
-}
-
-void AdvancedVSTiAudioProcessorEditor::LedToggleButton::mouseDown (const juce::MouseEvent& event)
-{
-    pressVisualUntilMs = juce::Time::getMillisecondCounterHiRes() + 130.0;
-    repaint();
-    juce::Component::SafePointer<LedToggleButton> safeThis (this);
-    juce::Timer::callAfterDelay (150, [safeThis]
-    {
-        if (safeThis != nullptr)
-            safeThis->repaint();
-    });
-
-    juce::ToggleButton::mouseDown (event);
-}
-
-void AdvancedVSTiAudioProcessorEditor::LedToggleButton::mouseUp (const juce::MouseEvent& event)
-{
-    pressVisualUntilMs = juce::Time::getMillisecondCounterHiRes() + 85.0;
-    repaint();
-    juce::Component::SafePointer<LedToggleButton> safeThis (this);
-    juce::Timer::callAfterDelay (100, [safeThis]
-    {
-        if (safeThis != nullptr)
-            safeThis->repaint();
-    });
-
-    juce::ToggleButton::mouseUp (event);
-}
-
-void AdvancedVSTiAudioProcessorEditor::LedToggleButton::paintButton (juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown)
-{
-    auto area = getLocalBounds().toFloat().reduced (0.5f);
-    const bool pulsePressed = juce::Time::getMillisecondCounterHiRes() < pressVisualUntilMs;
-    const bool pressedLook = shouldDrawButtonAsDown || pulsePressed;
-    const auto radius = scaledFloat (4.5f, scale);
-    const auto corner = scaledFloat (4.5f, scale);
-    const auto outline = juce::jmax (1.0f, scaledFloat (1.0f, scale));
-    const auto fill = pressedLook ? theme.panel.brighter (0.12f)
-                                  : (shouldDrawButtonAsHighlighted ? theme.panel.brighter (0.08f) : theme.panel.brighter (0.04f));
-
-    if (theme.tributeVirus)
-    {
-        const bool iconOnly = getButtonText().isEmpty();
-        const bool compactVirusToggle = virusIndicatorOnly || getWidth() <= scaledInt (22.0f, scale) || getHeight() <= scaledInt (22.0f, scale);
-        const auto ledDiameter = scaledFloat ((compactVirusToggle || virusIndicatorOnly) ? 5.2f : 4.6f, scale);
-        const bool ledStripOnly = virusIndicatorOnly || (iconOnly && ! virusTopLedVisible && (area.getWidth() <= scaledFloat (26.0f, scale) || area.getHeight() <= scaledFloat (16.0f, scale)));
-        auto ledBounds = juce::Rectangle<float> (ledDiameter, ledDiameter)
-            .withCentre (ledStripOnly
-                             ? area.getCentre()
-                             : juce::Point<float> (area.getCentreX(), area.getY() + ledDiameter + scaledFloat (1.0f, scale)));
-
-        auto paintVirusLed = [&] (juce::Rectangle<float> bounds, bool ledOn, juce::Colour offColour)
-        {
-            const auto glowColour = ledOn ? juce::Colour::fromRGB (255, 74, 78) : offColour.brighter (0.25f);
-            g.setColour (glowColour.withAlpha (ledOn ? 0.18f : 0.045f));
-            g.fillEllipse (bounds.expanded (scaledFloat (3.0f, scale), scaledFloat (3.0f, scale)));
-            g.setColour (glowColour.withAlpha (ledOn ? 0.10f : 0.03f));
-            g.fillEllipse (bounds.expanded (scaledFloat (5.0f, scale), scaledFloat (5.0f, scale)));
-            g.setColour (ledOn ? juce::Colour::fromRGB (255, 66, 70) : offColour);
-            g.fillEllipse (bounds);
-            g.setColour ((ledOn ? juce::Colour::fromRGB (255, 196, 196) : offColour.brighter (0.55f)).withAlpha (0.9f));
-            g.drawEllipse (bounds, outline);
-        };
-
-        if (virusIndicatorOnly)
-        {
-            if (shouldDrawButtonAsHighlighted || pressedLook)
-            {
-                g.setColour (juce::Colours::white.withAlpha (pressedLook ? 0.12f : 0.07f));
-                g.drawRoundedRectangle (area.reduced (1.0f), scaledFloat (3.2f, scale), outline);
-            }
-
-            const auto ledOn = getToggleState();
-            paintVirusLed (ledBounds, ledOn, juce::Colour::fromRGB (72, 26, 28));
-            return;
-        }
-
-        auto buttonArea = area.reduced (scaledFloat (1.4f, scale), scaledFloat (1.4f, scale));
-        if (virusTopLedVisible)
-            buttonArea = buttonArea.withTrimmedTop ((ledBounds.getBottom() - area.getY()) + scaledFloat (2.4f, scale));
-        buttonArea = buttonArea.reduced (scaledFloat (0.9f, scale), scaledFloat (0.9f, scale));
-
-        const auto buttonSize = juce::jmin (buttonArea.getWidth(), buttonArea.getHeight());
-        buttonArea = juce::Rectangle<float> (buttonSize, buttonSize)
-            .withCentre ({ buttonArea.getCentreX(), buttonArea.getCentreY() + scaledFloat (0.2f, scale) });
-
-        if (pressedLook)
-            buttonArea = buttonArea.translated (scaledFloat (0.25f, scale), scaledFloat (0.85f, scale));
-
-        auto bezelArea = buttonArea.expanded (scaledFloat (1.1f, scale), scaledFloat (1.1f, scale));
-        if (pressedLook)
-            bezelArea = bezelArea.translated (scaledFloat (-0.15f, scale), scaledFloat (-0.15f, scale));
-        g.setColour (juce::Colours::black.withAlpha (0.55f));
-        g.fillRoundedRectangle (bezelArea, scaledFloat (2.2f, scale));
-        g.setColour (juce::Colours::black.withAlpha (0.85f));
-        g.drawRoundedRectangle (bezelArea, scaledFloat (2.2f, scale), juce::jmax (1.0f, scaledFloat (1.0f, scale)));
-
-        const auto bodyTop = pressedLook ? juce::Colour::fromRGB (182, 188, 199) : juce::Colour::fromRGB (232, 236, 243);
-        const auto bodyBottom = pressedLook ? juce::Colour::fromRGB (44, 49, 59) : juce::Colour::fromRGB (62, 68, 80);
-        juce::ColourGradient bodyFill (bodyTop, buttonArea.getCentreX(), buttonArea.getY(),
-                                       bodyBottom, buttonArea.getCentreX(), buttonArea.getBottom(), false);
-        g.setGradientFill (bodyFill);
-        g.fillRoundedRectangle (buttonArea, scaledFloat (2.6f, scale));
-        g.setColour (juce::Colours::white.withAlpha (pressedLook ? 0.26f : 0.48f));
-        g.drawRoundedRectangle (buttonArea.reduced (0.5f), scaledFloat (2.6f, scale), outline);
-        g.setColour (juce::Colours::black.withAlpha (0.62f));
-        g.drawRoundedRectangle (buttonArea, scaledFloat (2.6f, scale), outline);
-
-        if (pressedLook)
-        {
-            auto pressedShadow = buttonArea;
-            g.setColour (juce::Colours::black.withAlpha (0.18f));
-            g.fillRoundedRectangle (pressedShadow.removeFromTop (scaledFloat (2.2f, scale)), scaledFloat (2.0f, scale));
-        }
-
-        if (virusTopLedVisible)
-        {
-            const auto ledOn = getToggleState();
-            paintVirusLed (ledBounds, ledOn, juce::Colour::fromRGB (64, 24, 24));
-        }
-
-        if (! iconOnly)
-        {
-            g.setColour (juce::Colour::fromRGB (31, 34, 39));
-            g.setFont (juce::Font (juce::FontOptions { 7.1f * scale, juce::Font::bold }));
-            g.drawFittedText (getButtonText(), buttonArea.toNearestInt().reduced (scaledInt (2.0f, scale), 0), juce::Justification::centred, 1);
-        }
-
-        return;
-    }
-
+    auto r = area.toFloat().reduced (0.5f);
     g.setColour (fill);
-    g.fillRoundedRectangle (area, corner);
-    g.setColour (theme.trim.withAlpha (0.95f));
-    g.drawRoundedRectangle (area, corner, outline);
-
-    const bool compactVirusToggle = theme.tributeVirus && getWidth() <= scaledInt (22.0f, scale);
-    if (compactVirusToggle)
-    {
-        auto ledBounds = area.reduced (scaledFloat (4.0f, scale));
-        g.setColour (getToggleState() ? theme.accent.brighter (0.16f) : theme.panelEdge.darker (0.6f));
-        g.fillEllipse (ledBounds);
-        g.setColour (juce::Colours::black.withAlpha (0.45f));
-        g.drawEllipse (ledBounds, outline);
-        return;
-    }
-
-    auto ledBounds = juce::Rectangle<float> (radius * 2.0f, radius * 2.0f)
-        .withCentre ({ area.getX() + scaledFloat (10.0f, scale), area.getCentreY() });
-    g.setColour (getToggleState() ? theme.accent.brighter (0.16f) : theme.panelEdge.darker (0.6f));
-    g.fillEllipse (ledBounds);
-    g.setColour (juce::Colours::black.withAlpha (0.45f));
-    g.drawEllipse (ledBounds, outline);
-
-    g.setColour (getToggleState() ? theme.legend : theme.hint.brighter (0.1f));
-    g.setFont (juce::Font (juce::FontOptions { 8.2f * scale, juce::Font::bold }));
-    g.drawFittedText (getButtonText(),
-                      getLocalBounds().withTrimmedLeft (scaledInt (18.0f, scale)).reduced (scaledInt (4.0f, scale), 0),
-                      juce::Justification::centred,
-                      1);
+    g.fillRoundedRectangle (r, radius);
+    g.setColour (border);
+    g.drawRoundedRectangle (r, radius, 1.0f);
 }
 
-void AdvancedVSTiAudioProcessorEditor::AccentLookAndFeel::drawRotarySlider (
-    juce::Graphics& g,
-    int x,
-    int y,
-    int width,
-    int height,
-    float sliderPosProportional,
-    float rotaryStartAngle,
-    float rotaryEndAngle,
-    juce::Slider&)
+Rect cell (Rect area, int index, int count, int gap = 0)
 {
-    const bool useVirusStyleKnob = theme.tributeVirus
-                                   || theme.tribute909
-                                   || (! theme.tribute303 && ! theme.vecPadMachine);
+    const int width = area.getWidth() + gap;
+    const int x0 = index * width / count;
+    const int x1 = (index + 1) * width / count;
+    return { area.getX() + x0, area.getY(), x1 - x0 - gap, area.getHeight() };
+}
 
-    if (theme.tribute303)
+struct Style final : mutagenConsole::Feel
+{
+    explicit Style (Colour a) : accent (a)
     {
-        const auto rawBounds = juce::Rectangle<float> (static_cast<float> (x), static_cast<float> (y), static_cast<float> (width), static_cast<float> (height)).reduced (10.0f);
-        const auto size = juce::jmin (rawBounds.getWidth(), rawBounds.getHeight());
-        const auto bounds = juce::Rectangle<float> (size, size).withCentre (rawBounds.getCentre());
-        const auto centre = bounds.getCentre();
-        const auto radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
-        const auto angle = rotaryStartAngle + (sliderPosProportional * (rotaryEndAngle - rotaryStartAngle));
+        setColour (PopupMenu::backgroundColourId, panel);
+        setColour (PopupMenu::textColourId, ink);
+        setColour (PopupMenu::highlightedBackgroundColourId, accent.withAlpha (0.23f));
+        setColour (PopupMenu::highlightedTextColourId, ink);
+        setColour (ComboBox::textColourId, ink);
+        setColour (Slider::textBoxTextColourId, accent);
+        setColour (Slider::textBoxBackgroundColourId, Colours::transparentBlack);
+        setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
+        setColour (TextEditor::backgroundColourId, dark);
+        setColour (TextEditor::textColourId, ink);
+        setColour (TextEditor::focusedOutlineColourId, accent);
+        setColour (TooltipWindow::backgroundColourId, soft);
+        setColour (TooltipWindow::textColourId, ink);
+        setColour (TooltipWindow::outlineColourId, edge);
+    }
 
-        g.setColour (juce::Colours::black.withAlpha (0.16f));
-        g.fillEllipse (bounds.translated (0.0f, 2.0f));
+    Font getComboBoxFont (ComboBox& box) override { return type (box.getHeight() > 34 ? 17.0f : 15.0f, true); }
+    Font getPopupMenuFont() override { return type (16.0f); }
 
-        g.setColour (theme.knobBody.isTransparent() ? juce::Colour::fromRGB (233, 232, 225) : theme.knobBody);
-        g.fillEllipse (bounds);
-        g.setColour (juce::Colours::white.withAlpha (0.84f));
-        g.drawEllipse (bounds.reduced (1.0f), 1.0f);
-        g.setColour (juce::Colour::fromRGB (108, 108, 104));
-        g.drawEllipse (bounds, 1.6f);
+    void positionComboBoxText (ComboBox& c, Label& label) override
+    {
+        label.setBounds (8, 0, c.getWidth() - 31, c.getHeight());
+        label.setFont (getComboBoxFont (c));
+        label.setMinimumHorizontalScale (0.88f);
+    }
 
-        for (int index = 0; index < 22; ++index)
+    void drawComboBox (Graphics& g, int w, int h, bool down, int, int, int, int, ComboBox& c) override
+    {
+        sheet (g, { 0, 0, w, h }, dark, down || c.hasKeyboardFocus (true) || c.isMouseOver (true) ? accent : Colour (0xff3f4b58), 5);
+        const auto x = (float) w - 16.0f, y = (float) h * 0.5f;
+        Path p;
+        p.startNewSubPath (x - 4, y - 2);
+        p.lineTo (x, y + 2);
+        p.lineTo (x + 4, y - 2);
+        g.setColour (accent);
+        g.strokePath (p, PathStrokeType (1.6f, PathStrokeType::curved, PathStrokeType::rounded));
+    }
+
+    Label* createSliderTextBox (Slider& s) override
+    {
+        auto* label = LookAndFeel_V4::createSliderTextBox (s);
+        label->setFont (type (14, true));
+        label->setMinimumHorizontalScale (0.86f);
+        label->setBorderSize (BorderSize<int> (0));
+        return label;
+    }
+
+    void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos,
+                           float start, float end, Slider& s) override
+    {
+        const bool hot = s.isMouseOverOrDragging() || s.hasKeyboardFocus (true);
+        const float cx = x + w * .5f, cy = y + h * .5f;
+        const float r = jmin (47.0f, .5f * jmin (w, h) - 2.5f);
+        if (r < 6) return;
+        const float angle = start + pos * (end - start);
+        const auto point = [=] (float a, float distance)
         {
-            const auto proportion = static_cast<float> (index) / 21.0f;
-            const auto tickAngle = rotaryStartAngle + (proportion * (rotaryEndAngle - rotaryStartAngle));
-            const auto innerRadius = radius * 0.76f;
-            const auto outerRadius = radius * 0.92f;
-            const auto innerPoint = centre.getPointOnCircumference (innerRadius, tickAngle);
-            const auto outerPoint = centre.getPointOnCircumference (outerRadius, tickAngle);
-            g.setColour (theme.trim.isTransparent() ? juce::Colour::fromRGB (126, 72, 46) : theme.trim.withAlpha (0.7f));
-            g.drawLine ({ innerPoint, outerPoint }, 1.2f);
-        }
-
-        const auto capRadius = radius * 0.28f;
-        g.setColour (theme.knobCap.isTransparent() ? juce::Colour::fromRGB (64, 64, 66) : theme.knobCap);
-        g.fillEllipse (juce::Rectangle<float> (capRadius * 2.0f, capRadius * 2.0f).withCentre (centre));
-        g.setColour (juce::Colours::black.withAlpha (0.25f));
-        g.drawEllipse (juce::Rectangle<float> (capRadius * 2.0f, capRadius * 2.0f).withCentre (centre), 1.0f);
-
-        juce::Path indicator;
-        indicator.addRoundedRectangle (-2.0f, -radius * 0.72f, 4.0f, radius * 0.36f, 2.0f);
-        g.setColour (theme.accent);
-        g.fillPath (indicator, juce::AffineTransform::rotation (angle).translated (centre.x, centre.y));
-        return;
-    }
-
-    if (theme.tribute909 && ! useVirusStyleKnob)
-    {
-        const auto rawBounds = juce::Rectangle<float> (static_cast<float> (x), static_cast<float> (y), static_cast<float> (width), static_cast<float> (height)).reduced (10.0f);
-        const auto size = juce::jmin (rawBounds.getWidth(), rawBounds.getHeight());
-        const auto bounds = juce::Rectangle<float> (size, size).withCentre (rawBounds.getCentre());
-        const auto centre = bounds.getCentre();
-        const auto radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
-        const auto angle = rotaryStartAngle + (sliderPosProportional * (rotaryEndAngle - rotaryStartAngle));
-
-        g.setColour (juce::Colours::black.withAlpha (0.24f));
-        g.fillEllipse (bounds.translated (0.0f, 2.5f));
-
-        g.setColour (theme.knobBody.isTransparent() ? juce::Colour::fromRGB (48, 49, 49) : theme.knobBody);
-        g.fillEllipse (bounds);
-        g.setColour (juce::Colours::white.withAlpha (0.18f));
-        g.drawEllipse (bounds.reduced (1.2f), 1.0f);
-        g.setColour (juce::Colours::black.withAlpha (0.45f));
-        g.drawEllipse (bounds, 1.2f);
-
-        for (int index = 0; index < 19; ++index)
-        {
-            const auto proportion = static_cast<float> (index) / 18.0f;
-            const auto tickAngle = rotaryStartAngle + (proportion * (rotaryEndAngle - rotaryStartAngle));
-            const auto innerPoint = centre.getPointOnCircumference (radius * 0.84f, tickAngle);
-            const auto outerPoint = centre.getPointOnCircumference (radius * 1.08f, tickAngle);
-            g.setColour (theme.panelEdge.darker (0.4f).withAlpha (0.9f));
-            g.drawLine ({ innerPoint, outerPoint }, index % 3 == 0 ? 1.4f : 0.9f);
-        }
-
-        juce::Path indicator;
-        indicator.addRoundedRectangle (-1.8f, -radius * 0.72f, 3.6f, radius * 0.34f, 1.8f);
-        g.setColour (theme.accent);
-        g.fillPath (indicator, juce::AffineTransform::rotation (angle).translated (centre.x, centre.y));
-
-        const auto capRadius = radius * 0.22f;
-        g.setColour (theme.knobCap.isTransparent() ? juce::Colour::fromRGB (78, 78, 76) : theme.knobCap);
-        g.fillEllipse (juce::Rectangle<float> (capRadius * 2.0f, capRadius * 2.0f).withCentre (centre));
-        return;
-    }
-
-    if (useVirusStyleKnob)
-    {
-        const auto rawBounds = juce::Rectangle<float> (static_cast<float> (x), static_cast<float> (y), static_cast<float> (width), static_cast<float> (height)).reduced (6.0f);
-        const auto size = juce::jmin (rawBounds.getWidth(), rawBounds.getHeight());
-        const auto bounds = juce::Rectangle<float> (size, size).withCentre (rawBounds.getCentre());
-        const auto centre = bounds.getCentre();
-        const auto radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
-        const auto angle = rotaryStartAngle + (sliderPosProportional * (rotaryEndAngle - rotaryStartAngle));
-        const auto knobBody = theme.knobBody.isTransparent() ? theme.panel.brighter (0.22f) : theme.knobBody;
-        const auto trim = theme.trim.isTransparent() ? theme.panelEdge : theme.trim;
-        const auto legend = theme.legend.isTransparent() ? theme.text.withAlpha (0.88f) : theme.legend;
-        const auto knobCap = (theme.knobCap.isTransparent() ? theme.text : theme.knobCap).brighter (0.14f);
-
-        g.setColour (juce::Colours::black.withAlpha (0.28f));
-        g.fillEllipse (bounds.translated (0.0f, 2.5f));
-
-        juce::ColourGradient knobFill (knobBody.brighter (0.2f), bounds.getCentreX(), bounds.getY(),
-                                       knobBody.darker (0.55f), bounds.getCentreX(), bounds.getBottom(), false);
-        g.setGradientFill (knobFill);
-        g.fillEllipse (bounds);
-        g.setColour (juce::Colours::white.withAlpha (0.26f));
-        g.drawEllipse (bounds.reduced (1.0f), 3.0f);
-        g.setColour (trim.withAlpha (0.9f));
-        g.drawEllipse (bounds, 1.5f);
-
-        const float dotRingRadius = (radius * 1.06f) + 6.0f;
-        for (int index = 0; index < 29; ++index)
-        {
-            const auto proportion = static_cast<float> (index) / 28.0f;
-            const auto tickAngle = rotaryStartAngle + (proportion * (rotaryEndAngle - rotaryStartAngle));
-            const auto dotCentre = centre.getPointOnCircumference (dotRingRadius, tickAngle);
-            const auto dotRadius = index % 7 == 0 ? radius * 0.065f : radius * 0.052f;
-            const auto dotBounds = juce::Rectangle<float> (dotRadius * 2.0f, dotRadius * 2.0f).withCentre (dotCentre);
-            g.setColour ((index % 7 == 0) ? legend.withAlpha (0.88f) : trim.withAlpha (0.74f));
-            g.fillEllipse (dotBounds);
-        }
-
-        const float indicatorLength = (radius * 0.76f) + 1.0f;
-        juce::Path indicator;
-        indicator.addRoundedRectangle (-1.05f, -indicatorLength, 2.1f, indicatorLength, 1.0f);
-        g.setColour (knobCap);
-        g.fillPath (indicator, juce::AffineTransform::rotation (angle).translated (centre.x, centre.y));
-        return;
-    }
-
-    const auto rawBounds = juce::Rectangle<float> (static_cast<float> (x), static_cast<float> (y), static_cast<float> (width), static_cast<float> (height)).reduced (8.0f);
-    const auto size = juce::jmin (rawBounds.getWidth(), rawBounds.getHeight());
-    const auto bounds = juce::Rectangle<float> (size, size).withCentre (rawBounds.getCentre());
-    const auto radius = juce::jmin (bounds.getWidth(), bounds.getHeight()) * 0.5f;
-    const auto lineW = juce::jmin (7.0f, radius * 0.14f);
-    const auto angle = rotaryStartAngle + (sliderPosProportional * (rotaryEndAngle - rotaryStartAngle));
-    const auto centre = bounds.getCentre();
-    const auto arcRadius = radius - (lineW * 0.5f);
-
-    g.setColour (theme.accentGlow.withAlpha (0.18f));
-    g.fillEllipse (bounds.expanded (4.0f));
-
-    g.setColour (theme.panel.brighter (0.12f));
-    g.fillEllipse (bounds);
-
-    g.setColour (theme.panelEdge);
-    g.drawEllipse (bounds, 1.4f);
-
-    juce::Path backgroundArc;
-    backgroundArc.addCentredArc (centre.x, centre.y, arcRadius, arcRadius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
-    g.setColour (theme.panelEdge.brighter (0.2f));
-    g.strokePath (backgroundArc, juce::PathStrokeType (lineW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-    juce::Path valueArc;
-    valueArc.addCentredArc (centre.x, centre.y, arcRadius, arcRadius, 0.0f, rotaryStartAngle, angle, true);
-    g.setColour (theme.accent);
-    g.strokePath (valueArc, juce::PathStrokeType (lineW, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-    const auto pointerLength = arcRadius * 0.72f;
-    const auto pointerThickness = juce::jmax (2.0f, radius * 0.08f);
-    juce::Path pointer;
-    pointer.addRoundedRectangle (-pointerThickness * 0.5f, -pointerLength, pointerThickness, pointerLength, pointerThickness * 0.5f);
-    g.setColour (theme.text);
-    g.fillPath (pointer, juce::AffineTransform::rotation (angle).translated (centre.x, centre.y));
-
-    g.setColour (theme.panelEdge.brighter (0.6f));
-    g.fillEllipse (juce::Rectangle<float> (pointerThickness * 1.8f, pointerThickness * 1.8f).withCentre (centre));
-}
-
-AdvancedVSTiAudioProcessorEditor::KnobCard::KnobCard (
-    AccentLookAndFeel& lf,
-    const juce::String& titleText,
-    const juce::String& hintText,
-    bool compactLayout,
-    const juce::String& toggleText)
-    : lookAndFeel (lf),
-      compact (compactLayout)
-{
-    const bool useFixedInstrumentLayout = ! lf.theme.tribute303
-                                          && ! lf.theme.tributeVirus
-                                          && ! lf.theme.vecPadMachine;
-    const auto tooltip = buildControlTooltip (titleText, hintText);
-    setTooltip (tooltip);
-    titleLabel.setText (titleText, juce::dontSendNotification);
-    titleLabel.setJustificationType (juce::Justification::centred);
-    titleLabel.setColour (juce::Label::textColourId,
-                          (lf.theme.tributeVirus || lf.theme.tribute303 || lf.theme.tribute909) ? lf.theme.legend : lf.theme.text);
-    titleLabel.setMinimumHorizontalScale (0.72f);
-    titleLabel.setTooltip (tooltip);
-    addAndMakeVisible (titleLabel);
-
-    hintLabel.setText (hintText, juce::dontSendNotification);
-    hintLabel.setJustificationType (juce::Justification::centred);
-    hintLabel.setColour (juce::Label::textColourId,
-                         (lf.theme.tribute909 || lf.theme.tributeVirus) ? lf.theme.panelEdge.brighter (0.18f) : lf.theme.hint);
-    hintLabel.setMinimumHorizontalScale (0.75f);
-    hintLabel.setTooltip (tooltip);
-    addAndMakeVisible (hintLabel);
-
-    if (toggleText.isNotEmpty())
-    {
-        toggleButton = std::make_unique<LedToggleButton> (lf.theme, toggleText);
-        toggleButton->setTooltip (titleText + " toggle");
-        addAndMakeVisible (*toggleButton);
-    }
-
-    slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-    slider.setLookAndFeel (&lookAndFeel);
-    slider.setTooltip (tooltip);
-    slider.setColour (juce::Slider::textBoxTextColourId, lf.theme.text);
-    slider.setColour (juce::Slider::textBoxBackgroundColourId,
-                      lf.theme.tribute303 ? lf.theme.faceplate.brighter (0.05f)
-                                         : (lf.theme.tributeVirus ? lf.theme.panel.brighter (0.04f)
-                                                                  : (lf.theme.tribute909 ? lf.theme.faceplate.brighter (0.1f) : lf.theme.panel.darker (0.2f))));
-    slider.setColour (juce::Slider::textBoxOutlineColourId, (lf.theme.tribute303 || lf.theme.tribute909 || lf.theme.tributeVirus) ? lf.theme.trim : lf.theme.panelEdge);
-    slider.setColour (juce::Slider::textBoxHighlightColourId, lf.theme.accent.withAlpha (0.18f));
-    addAndMakeVisible (slider);
-
-    if (lf.theme.tributeVirus || useFixedInstrumentLayout)
-    {
-        titleLabel.setVisible (false);
-        hintLabel.setVisible (false);
-    }
-
-    updateMetrics();
-}
-
-void AdvancedVSTiAudioProcessorEditor::KnobCard::setScale (float scaleFactor)
-{
-    scale = juce::jlimit (0.7f, 1.8f, scaleFactor);
-    if (toggleButton != nullptr)
-        toggleButton->setScale (scale);
-    updateMetrics();
-    resized();
-}
-
-void AdvancedVSTiAudioProcessorEditor::KnobCard::setMeterEnabled (bool shouldEnable)
-{
-    if (meterEnabled == shouldEnable)
-        return;
-
-    meterEnabled = shouldEnable;
-    resized();
-    repaint();
-}
-
-void AdvancedVSTiAudioProcessorEditor::KnobCard::setMeterLevel (float newLevel)
-{
-    const auto clamped = juce::jlimit (0.0f, 2.0f, newLevel);
-    if (std::abs (meterLevel - clamped) < 0.0025f)
-        return;
-
-    meterLevel = clamped;
-    repaint();
-}
-
-void AdvancedVSTiAudioProcessorEditor::KnobCard::updateMetrics()
-{
-    const auto& skin = lookAndFeel.theme;
-    const bool useFixedInstrumentLayout = ! skin.tribute303
-                                          && ! skin.tributeVirus
-                                          && ! skin.vecPadMachine;
-    const auto titleSize = (lookAndFeel.theme.tributeVirus ? 9.4f
-                            : (lookAndFeel.theme.tribute909 && compact ? 8.4f
-                               : ((lookAndFeel.theme.tribute303 || compact) ? 10.5f : 14.0f))) * scale;
-    const auto hintSize = (lookAndFeel.theme.tributeVirus ? 7.4f
-                           : (lookAndFeel.theme.tribute909 && compact ? 0.1f
-                              : ((lookAndFeel.theme.tribute303 || compact) ? 8.4f : 11.0f))) * scale;
-    titleLabel.setFont (juce::Font (titleSize, juce::Font::bold));
-    hintLabel.setFont (juce::Font (hintSize, juce::Font::plain));
-
-    slider.setColour (juce::Slider::textBoxTextColourId, skin.text);
-    slider.setColour (juce::Slider::textBoxBackgroundColourId,
-                      skin.tribute303 ? skin.faceplate.brighter (0.05f)
-                                      : (skin.tributeVirus ? juce::Colours::transparentBlack
-                                                           : (skin.tribute909 ? skin.faceplate.brighter (0.1f)
-                                                                              : skin.panel.darker (0.2f))));
-    slider.setColour (juce::Slider::textBoxOutlineColourId,
-                      skin.tributeVirus ? juce::Colours::transparentBlack
-                                        : ((skin.tribute303 || skin.tribute909) ? skin.trim : skin.panelEdge));
-    slider.setColour (juce::Slider::textBoxHighlightColourId,
-                      skin.tributeVirus ? juce::Colours::transparentBlack : skin.accent.withAlpha (0.18f));
-
-    if (skin.tributeVirus || useFixedInstrumentLayout)
-    {
-        slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-        slider.setColour (juce::Slider::textBoxTextColourId, juce::Colours::transparentBlack);
-    }
-    else
-    {
-        slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false,
-                                juce::roundToInt (((lookAndFeel.theme.tribute909 ? (compact ? 42.0f : 54.0f) : (lookAndFeel.theme.tribute303 ? 56.0f : (compact ? 62.0f : 72.0f)))) * scale),
-                                juce::roundToInt ((lookAndFeel.theme.tribute909 ? (compact ? 16.0f : 18.0f) : (lookAndFeel.theme.tribute303 ? 18.0f : 22.0f)) * scale));
-    }
-    slider.setMouseDragSensitivity (juce::roundToInt (((lookAndFeel.theme.tributeVirus || useFixedInstrumentLayout) ? 185.0f : (compact ? 170.0f : 140.0f))
-                                                      / juce::jmax (0.75f, scale)));
-}
-
-juce::Button* AdvancedVSTiAudioProcessorEditor::KnobCard::getToggleButton() noexcept
-{
-    return toggleButton.get();
-}
-
-void AdvancedVSTiAudioProcessorEditor::KnobCard::paint (juce::Graphics& g)
-{
-    auto area = getLocalBounds().toFloat().reduced (1.0f);
-    const bool useFixedInstrumentLayout = ! lookAndFeel.theme.tribute303
-                                          && ! lookAndFeel.theme.tributeVirus
-                                          && ! lookAndFeel.theme.vecPadMachine;
-    auto paintMeter = [&]
-    {
-        if (! meterEnabled)
-            return;
-
-        const auto meterGap = scaledFloat ((lookAndFeel.theme.tributeVirus || useFixedInstrumentLayout) ? 6.0f : 4.0f, scale);
-        const auto meterWidth = scaledFloat ((lookAndFeel.theme.tributeVirus || useFixedInstrumentLayout) ? 8.0f : 6.0f, scale);
-        auto meterBounds = slider.getBounds().toFloat();
-        meterBounds.setX (slider.getRight() + meterGap);
-        meterBounds.setWidth (meterWidth);
-        meterBounds = meterBounds.reduced (0.0f, scaledFloat ((lookAndFeel.theme.tribute909 && compact) ? 8.0f : 10.0f, scale));
-        meterBounds = meterBounds.withTrimmedBottom (scaledFloat ((lookAndFeel.theme.tributeVirus || useFixedInstrumentLayout) ? 8.0f : 4.0f, scale));
-
-        if (meterBounds.getHeight() < scaledFloat (16.0f, scale))
-            return;
-
-        const auto meterRadius = scaledFloat (3.0f, scale);
-        g.setColour (lookAndFeel.theme.panelEdge.withAlpha (0.65f));
-        g.fillRoundedRectangle (meterBounds, meterRadius);
-
-        auto slot = meterBounds.reduced (scaledFloat (1.0f, scale));
-        g.setColour (juce::Colours::black.withAlpha (0.22f));
-        g.fillRoundedRectangle (slot, juce::jmax (1.0f, meterRadius - scaledFloat (1.0f, scale)));
-
-        const auto meterDb = juce::Decibels::gainToDecibels (juce::jmax (meterLevel, 0.0001f), -60.0f);
-        const auto meterNorm = juce::jlimit (0.0f, 1.0f, juce::jmap (meterDb, -60.0f, 6.0f, 0.0f, 1.0f));
-        if (meterNorm > 0.0f)
-        {
-            auto fill = slot.withTop (slot.getBottom() - slot.getHeight() * meterNorm);
-            juce::ColourGradient gradient (lookAndFeel.theme.accent, fill.getBottomLeft(),
-                                           lookAndFeel.theme.accentGlow.brighter (0.1f), fill.getTopRight(), false);
-            g.setGradientFill (gradient);
-            g.fillRoundedRectangle (fill, juce::jmax (1.0f, meterRadius - scaledFloat (1.2f, scale)));
-        }
-
-        g.setColour (juce::Colours::white.withAlpha (0.16f));
-        g.drawRoundedRectangle (meterBounds, meterRadius, juce::jmax (1.0f, scaledFloat (1.0f, scale)));
-    };
-
-    if (lookAndFeel.theme.tribute303)
-    {
-        const auto radius = scaledFloat (12.0f, scale);
-        g.setColour (lookAndFeel.theme.faceplate.withAlpha (0.92f));
-        g.fillRoundedRectangle (area, radius);
-        g.setColour (lookAndFeel.theme.trim.withAlpha (0.85f));
-        g.drawRoundedRectangle (area, radius, juce::jmax (1.0f, scaledFloat (1.1f, scale)));
-        g.setColour (lookAndFeel.theme.accent.withAlpha (0.18f));
-        g.fillRoundedRectangle (area.removeFromBottom (scaledFloat (3.0f, scale)), scaledFloat (1.5f, scale));
-        paintMeter();
-        return;
-    }
-
-    if (lookAndFeel.theme.tributeVirus || useFixedInstrumentLayout)
-    {
-        paintMeter();
-        return;
-    }
-
-    if (lookAndFeel.theme.tribute909)
-    {
-        if (compact)
-        {
-            paintMeter();
-            return;
-        }
-
-        const auto radius = scaledFloat (8.0f, scale);
-        g.setColour (lookAndFeel.theme.faceplate.withAlpha (0.98f));
-        g.fillRoundedRectangle (area, radius);
-        g.setColour (lookAndFeel.theme.panelEdge);
-        g.drawRoundedRectangle (area, radius, juce::jmax (1.0f, scaledFloat (1.0f, scale)));
-
-        auto header = area.removeFromTop (scaledFloat (24.0f, scale));
-        g.setColour (lookAndFeel.theme.panelEdge);
-        g.fillRoundedRectangle (header, scaledFloat (6.0f, scale));
-        g.setColour (lookAndFeel.theme.accent.withAlpha (0.9f));
-        g.fillRect (header.removeFromBottom (scaledFloat (2.0f, scale)));
-        paintMeter();
-        return;
-    }
-
-    g.setColour (lookAndFeel.theme.panel.withAlpha (0.92f));
-    g.fillRoundedRectangle (area, scaledFloat (18.0f, scale));
-    g.setColour (lookAndFeel.theme.panelEdge);
-    g.drawRoundedRectangle (area, scaledFloat (18.0f, scale), juce::jmax (1.0f, scaledFloat (1.2f, scale)));
-    paintMeter();
-}
-
-void AdvancedVSTiAudioProcessorEditor::KnobCard::resized()
-{
-    const bool useFixedInstrumentLayout = ! lookAndFeel.theme.tribute303
-                                          && ! lookAndFeel.theme.tributeVirus
-                                          && ! lookAndFeel.theme.vecPadMachine;
-    const auto meterReserve = meterEnabled
-                                  ? scaledInt ((lookAndFeel.theme.tributeVirus || useFixedInstrumentLayout) ? 16.0f : 12.0f, scale)
-                                  : 0;
-
-    auto trimForMeter = [meterReserve] (juce::Rectangle<int> bounds)
-    {
-        return meterReserve > 0 ? bounds.withTrimmedRight (meterReserve) : bounds;
-    };
-
-    if (lookAndFeel.theme.tributeVirus || useFixedInstrumentLayout)
-    {
-        auto area = getLocalBounds();
-        titleLabel.setBounds ({});
-        hintLabel.setBounds ({});
-        if (toggleButton != nullptr)
-        {
-            const auto toggleSize = scaledInt (static_cast<float> (kVirusToggleSize), scale);
-            toggleButton->setBounds (area.getRight() - toggleSize, area.getY(), toggleSize, toggleSize);
-        }
-        const auto bottomTrim = lookAndFeel.theme.tribute909 ? kFixedDrumSliderBottomTrim : kVirusSliderBottomTrim;
-        slider.setBounds (trimForMeter (area.withTrimmedBottom (scaledInt (static_cast<float> (bottomTrim), scale))));
-        return;
-    }
-
-    if (lookAndFeel.theme.tribute909)
-    {
-        if (compact)
-        {
-            titleLabel.setBounds ({});
-            hintLabel.setBounds ({});
-            slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-            slider.setBounds (trimForMeter (getLocalBounds()));
-            return;
-        }
-        auto area = getLocalBounds().reduced (scaledInt (8.0f, scale));
-        titleLabel.setBounds (area.removeFromTop (scaledInt (18.0f, scale)));
-        slider.setBounds (trimForMeter (area.removeFromTop (juce::jmin (scaledInt (78.0f, scale),
-                                                                        juce::jmax (scaledInt (60.0f, scale), area.getHeight() - scaledInt (30.0f, scale))))));
-        hintLabel.setBounds (area.removeFromTop (scaledInt (14.0f, scale)));
-        return;
-    }
-
-    auto area = getLocalBounds().reduced (scaledInt (lookAndFeel.theme.tribute303 ? 8.0f : (compact ? 9.0f : 12.0f), scale));
-    if (toggleButton != nullptr)
-        toggleButton->setBounds ({});
-    titleLabel.setBounds (area.removeFromTop (scaledInt ((lookAndFeel.theme.tribute303 || compact) ? 18.0f : 22.0f, scale)));
-    hintLabel.setBounds (area.removeFromBottom (scaledInt (lookAndFeel.theme.tribute303 ? 16.0f : (compact ? 16.0f : 20.0f), scale)));
-    slider.setBounds (trimForMeter (area.reduced (0, scaledInt (lookAndFeel.theme.tribute303 ? 0.0f : (compact ? 4.0f : 2.0f), scale))));
-}
-
-AdvancedVSTiAudioProcessorEditor::ChoiceCard::ChoiceCard (Theme themeToUse, const ChoiceSpec& spec)
-    : theme (std::move (themeToUse))
-{
-    const auto tooltip = buildControlTooltip (spec.title, spec.hint);
-    setTooltip (tooltip);
-    titleLabel.setText (spec.title, juce::dontSendNotification);
-    titleLabel.setJustificationType (theme.tributeVirus ? juce::Justification::centred : juce::Justification::centredLeft);
-    titleLabel.setColour (juce::Label::textColourId, (theme.tribute303 || theme.tribute909 || theme.tributeVirus) ? theme.legend : theme.text);
-    titleLabel.setMinimumHorizontalScale (0.72f);
-    titleLabel.setTooltip (tooltip);
-    addAndMakeVisible (titleLabel);
-
-    hintLabel.setText (spec.hint, juce::dontSendNotification);
-    hintLabel.setJustificationType (theme.tributeVirus ? juce::Justification::centred : juce::Justification::centredLeft);
-    hintLabel.setColour (juce::Label::textColourId, (theme.tribute909 || theme.tributeVirus) ? theme.panelEdge.brighter (0.18f) : theme.hint);
-    hintLabel.setMinimumHorizontalScale (0.72f);
-    hintLabel.setTooltip (tooltip);
-    addAndMakeVisible (hintLabel);
-
-    usesLedButtons = theme.tributeVirus && spec.ledButtons && spec.values.size() > 0;
-    ledButtonColumns = juce::jmax (1, spec.buttonColumns > 0 ? spec.buttonColumns : spec.values.size());
-
-    combo.setColour (juce::ComboBox::backgroundColourId,
-                     theme.tribute303 ? theme.faceplate.brighter (0.06f)
-                                      : (theme.tributeVirus ? theme.panel.brighter (0.04f)
-                                                             : (theme.tribute909 ? theme.faceplate.brighter (0.08f) : theme.panel.brighter (0.08f))));
-    combo.setColour (juce::ComboBox::outlineColourId, (theme.tribute303 || theme.tribute909 || theme.tributeVirus) ? theme.trim : theme.panelEdge);
-    combo.setColour (juce::ComboBox::textColourId, theme.text);
-    combo.setColour (juce::ComboBox::arrowColourId, theme.accent);
-    combo.setTooltip (tooltip);
-    addAndMakeVisible (combo);
-
-    if (usesLedButtons)
-    {
-        const auto labels = spec.buttonLabels.isEmpty() ? spec.values : spec.buttonLabels;
-        for (int index = 0; index < labels.size(); ++index)
-        {
-            auto* button = optionButtons.add (new LedToggleButton (theme, labels[index], false));
-            button->setTooltip (tooltip);
-            button->onClick = [this, index]
-            {
-                combo.setSelectedId (index + 1, juce::sendNotificationSync);
-                syncButtonsFromCombo();
-            };
-            addAndMakeVisible (button);
-        }
-
-        combo.onChange = [this]
-        {
-            syncButtonsFromCombo();
+            return Point<float> (cx + std::sin (a) * distance, cy - std::cos (a) * distance);
         };
+        const float line = jlimit (2.2f, 4.2f, r * .105f);
+        const float outer = r - (r >= 32 ? 5 : 0);
+        if (r >= 32)
+        {
+            for (int i = 0; i <= 20; ++i)
+            {
+                const auto a = start + (end - start) * i / 20.0f;
+                g.setColour (i % 5 == 0 ? muted : Colour (0xff536271));
+                g.drawLine ({ point (a, r - 1.0f), point (a, r + (i % 5 == 0 ? 1.8f : .3f)) }, 1.2f);
+            }
+        }
+        auto arc = [&] (float from, float to, Colour col)
+        {
+            if (std::abs (to - from) < .001f) return;
+            Path path;
+            path.addCentredArc (cx, cy, outer, outer, 0, from, to, true);
+            g.setColour (col);
+            g.strokePath (path, PathStrokeType (line, PathStrokeType::curved, PathStrokeType::rounded));
+        };
+        arc (start, end, Colour (0xff414b57));
+        const auto origin = s.getMinimum() < 0 ? (float) s.valueToProportionOfLength (0) : 0.0f;
+        arc (start + origin * (end - start), angle, hot ? accent.brighter (.35f) : accent);
+        const float cap = outer - line - 1.6f;
+        mutagenConsole::knob (g,cx,cy,cap,angle,hot ? accent : ink);
     }
 
-    if (theme.tributeVirus)
+    Colour accent;
+};
+
+struct Key final : Button
+{
+    enum Kind { normal, tab, back, next, listen, stop, bypass };
+    Key (String name, Colour a, Kind k = normal) : Button (name), accent (a), kind (k)
     {
-        titleLabel.setVisible (false);
-        hintLabel.setVisible (false);
+        setButtonText (name);
+        setMouseCursor (MouseCursor::PointingHandCursor);
     }
-
-    updateMetrics();
-}
-
-void AdvancedVSTiAudioProcessorEditor::ChoiceCard::setScale (float scaleFactor)
-{
-    scale = juce::jlimit (0.7f, 1.8f, scaleFactor);
-    updateMetrics();
-    resized();
-}
-
-void AdvancedVSTiAudioProcessorEditor::ChoiceCard::updateMetrics()
-{
-    titleLabel.setFont (juce::Font (((theme.tribute303 || theme.tribute909 || theme.tributeVirus) ? 10.5f : 13.0f) * scale, juce::Font::bold));
-    hintLabel.setFont (juce::Font (((theme.tribute303 || theme.tribute909 || theme.tributeVirus) ? 8.4f : 11.0f) * scale, juce::Font::plain));
-    for (auto* button : optionButtons)
-        button->setScale (theme.tributeVirus ? scale * 0.92f : scale);
-}
-
-void AdvancedVSTiAudioProcessorEditor::ChoiceCard::paint (juce::Graphics& g)
-{
-    auto area = getLocalBounds().toFloat().reduced (1.0f);
-    if (theme.tribute303)
+    void paintButton (Graphics& g, bool hover, bool pressed) override
     {
-        const auto radius = scaledFloat (10.0f, scale);
-        g.setColour (theme.faceplate.withAlpha (0.96f));
-        g.fillRoundedRectangle (area, radius);
-        g.setColour (theme.trim);
-        g.drawRoundedRectangle (area, radius, juce::jmax (1.0f, scaledFloat (1.0f, scale)));
-        g.setColour (theme.accent.withAlpha (0.88f));
-        g.fillRoundedRectangle (area.removeFromLeft (scaledFloat (6.0f, scale)), scaledFloat (6.0f, scale));
-        return;
-    }
-
-    if (theme.tributeVirus)
-        return;
-
-    if (theme.tribute909)
-    {
-        const auto radius = scaledFloat (8.0f, scale);
-        g.setColour (theme.faceplate.withAlpha (0.98f));
-        g.fillRoundedRectangle (area, radius);
-        g.setColour (theme.panelEdge);
-        g.drawRoundedRectangle (area, radius, juce::jmax (1.0f, scaledFloat (1.0f, scale)));
-
-        auto header = area.removeFromTop (scaledFloat (24.0f, scale));
-        g.setColour (theme.panelEdge);
-        g.fillRoundedRectangle (header, scaledFloat (6.0f, scale));
-        g.setColour (theme.accent.withAlpha (0.95f));
-        g.fillRect (header.removeFromBottom (scaledFloat (2.0f, scale)));
-        return;
-    }
-
-    g.setColour (theme.panel.withAlpha (0.92f));
-    g.fillRoundedRectangle (area, scaledFloat (16.0f, scale));
-    g.setColour (theme.panelEdge);
-    g.drawRoundedRectangle (area, scaledFloat (16.0f, scale), juce::jmax (1.0f, scaledFloat (1.2f, scale)));
-}
-
-void AdvancedVSTiAudioProcessorEditor::ChoiceCard::resized()
-{
-    if (theme.tributeVirus)
-    {
+        const bool on = getToggleState();
         auto area = getLocalBounds();
-        titleLabel.setBounds ({});
-        hintLabel.setBounds ({});
-
-        if (usesLedButtons && optionButtons.size() > 0)
+        const bool hot = (hover || pressed || hasKeyboardFocus (false)) && isEnabled();
+        if (kind == tab)
         {
-            combo.setVisible (false);
-            combo.setBounds ({});
-
-            const int spacing = scaledInt (4.0f, scale);
-            const int columns = juce::jmax (1, ledButtonColumns);
-            const int rows = juce::jmax (1, (optionButtons.size() + columns - 1) / columns);
-            const int cellWidth = (area.getWidth() - spacing * (columns - 1)) / columns;
-            const int cellHeight = (area.getHeight() - spacing * (rows - 1)) / rows;
-
-            for (int index = 0; index < optionButtons.size(); ++index)
+            if (hot || on)
             {
-                const int row = index / columns;
-                const int column = index % columns;
-                optionButtons[index]->setBounds (area.getX() + column * (cellWidth + spacing),
-                                                 area.getY() + row * (cellHeight + spacing),
-                                                 cellWidth,
-                                                 cellHeight);
+                g.setColour (accent.withAlpha (on ? .09f : .04f));
+                g.fillRect (area);
+            }
+            if (on)
+            {
+                g.setColour (accent);
+                g.fillRect (area.removeFromBottom (3));
+            }
+            auto tabArea=getLocalBounds().reduced(4,0);
+            const auto caption=getButtonText()=="Arpeggiator" && tabArea.getWidth()<98 ? String ("Arp") : getButtonText();
+            const auto icon=mutagenIcons::forCaption(getButtonText());
+            const int slot=icon==mutagenIcons::Symbol::none ? 0 : 18;
+            const int w=jmin(tabArea.getWidth(),slot+1+roundToInt(GlyphArrangement::getStringWidth(type(14.8f,true),caption)));
+            tabArea=tabArea.withSizeKeepingCentre(w,tabArea.getHeight());
+            if (slot) mutagenIcons::draw(g,icon,tabArea.removeFromLeft(slot).withWidth(15).toFloat(),on ? accent:muted);
+            g.setColour(on || hot ? ink:muted);g.setFont(type(14.8f,true));
+            g.drawFittedText(caption,tabArea,Justification::centred,1,.76f);
+            return;
+        }
+        const auto highlight = kind == stop ? Colour (0xffff968c) : accent;
+        const auto fg = ! isEnabled() ? muted.withAlpha (.45f) : (on || hot || kind == listen ? highlight : ink);
+        mutagenConsole::press (g,area,highlight,on || kind==listen,hot,pressed);
+        if (kind == back || kind == next)
+        {
+            const float x = getWidth() * .5f, y = getHeight() * .5f, dir = kind == back ? -1.0f : 1.0f;
+            Path arrow;
+            arrow.startNewSubPath (x - 2*dir, y - 5);
+            arrow.lineTo (x + 3*dir, y);
+            arrow.lineTo (x - 2*dir, y + 5);
+            g.setColour (fg);
+            g.strokePath (arrow, PathStrokeType (1.8f, PathStrokeType::curved, PathStrokeType::rounded));
+            return;
+        }
+        if (kind==listen || kind==stop || kind==bypass || getButtonText()=="Random")
+        {
+            using mutagenIcons::Symbol;
+            const auto symbol=kind==listen ? Symbol::play : kind==stop ? Symbol::stop :
+                              kind==bypass ? Symbol::power : Symbol::random;
+            const int size = getWidth()<72 ? 10:14;
+            const int room = jmin(getWidth()-6, size+7+roundToInt(GlyphArrangement::getStringWidth(type(getWidth()<78 ? 13.f:14.5f,true),getButtonText())));
+            area=area.withSizeKeepingCentre(room,area.getHeight()).translated(0,pressed?1:0);
+            mutagenIcons::draw(g,symbol,area.removeFromLeft(size).toFloat(),kind==bypass && !on ? muted:highlight);
+            area.removeFromLeft(3);
+        }
+        g.setFont(type(getWidth() < 78 ? 13.f : 14.5f,true));
+        g.setColour(fg);
+        g.drawFittedText(getButtonText(),area,Justification::centred,1,.8f);
+    }
+    Colour accent;
+    Kind kind;
+};
+
+struct Dial final : Slider
+{
+    Dial (String parameter, String name, Processor& processor, int note)
+        : id (std::move (parameter)), owner (processor), preview (note)
+    {
+        setName (name);
+        setSliderStyle (RotaryHorizontalVerticalDrag);
+        setRotaryParameters (MathConstants<float>::pi * 1.24f, MathConstants<float>::pi * 2.76f, true);
+        setTextBoxStyle (TextBoxBelow, false, 88, 20);
+        setMouseDragSensitivity (155);
+        setMouseCursor (MouseCursor::UpDownResizeCursor);
+        setScrollWheelEnabled (false);
+        setTooltip (name + "   Â/   Shift for fine adjustment   Â/   Double-click to reset");
+    }
+    void mouseDown (const MouseEvent& event) override
+    {
+        if (preview >= 0 && event.mods.isLeftButtonDown()) owner.previewDrumPad (preview);
+        setMouseDragSensitivity (event.mods.isShiftDown() ? 1000 : 155);
+        Slider::mouseDown (event);
+    }
+    void mouseDrag (const MouseEvent& event) override
+    {
+        setMouseDragSensitivity (event.mods.isShiftDown() ? 1000 : 155);
+        Slider::mouseDrag (event);
+    }
+
+    bool isTime() const
+    {
+        return id.startsWith ("AMP") && id != "AMPSUSTAIN"
+            || id.startsWith ("FILT") && (id.endsWith ("ATTACK") || id.endsWith ("RELEASE") || id.endsWith ("DECAY"))
+            || id == "DELAYTIME" || id == "OSCGATE" || id == "PORTAMENTO"
+            || id == "VIBDELAY" || id == "VIBFADE"
+            || id.containsIgnoreCase ("SUSTAIN_") || id.containsIgnoreCase ("RELEASE_")
+            || id.startsWith ("VECPADATTACK_");
+    }
+    bool isPercent() const
+    {
+        return getMinimum() >= 0.0 && getMaximum() <= 1.51 && ! isTime()
+               && ! id.endsWith ("RATE") && ! id.startsWith ("RESONANCE") && id != "DETUNE";
+    }
+    String getTextFromValue (double v) override
+    {
+        if (id.startsWith ("VECPADTUNE_")) return String (v, 2) + " st";
+        if (id.startsWith ("VECPADSUSTAIN_") && v >= 119.995) return "Full hit";
+        if (id.startsWith ("VECPADATTACK_")) return String (v * 1000.0, v < .01 ? 2 : 1) + " ms";
+        if (isTime()) return v < 1 ? String (roundToInt (v*1000)) + " ms" : String (v, 2) + " s";
+        if (id.startsWith ("CUTOFF") || id.endsWith ("FREQ"))
+            return v >= 1000 ? String (v / 1000, 2) + " kHz" : String (roundToInt (v)) + " Hz";
+        if (id.endsWith ("RATE") || id == "PADMOTION") return String (v, 2) + " Hz";
+        if (id.endsWith ("GAIN")) return String (v, 1) + " dB";
+        if (id == "PITCHOFFSET" || id == "BENDRANGE") return String (v, id == "BENDRANGE" ? 0 : 2) + " st";
+        if (id == "VIBDEPTH" || id == "WHEELDEPTH") return String (v, 1) + " ct";
+        if (id.endsWith ("SEMITONE") || id.startsWith ("DRUMTUNE")) return String (v, 1) + " st";
+        if (getInterval() == 1.0) return String (roundToInt (v));
+        if (isPercent()) return String (v*100.0, std::abs (v) < .1 ? 1 : 0) + " %";
+        return String (v, id.contains ("DETUNE") ? 3 : 2);
+    }
+    double getValueFromText (const String& value) override
+    {
+        auto t = value.trim().toLowerCase();
+        if (id.startsWith ("VECPADSUSTAIN_") && t.startsWith ("full")) return 120.0;
+        double v = t.getDoubleValue();
+        if (t.contains ("khz") || t.endsWith ("k")) return v*1000;
+        if (t.endsWith ("ms")) return v/1000;
+        if (id.startsWith ("VECPADATTACK_") && ! t.endsWith ("s")) return v/1000;
+        if (t.endsWith ("%") || (isPercent() && id != "PADMOTION")) return v/100;
+        return v;
+    }
+    String id;
+    Processor& owner;
+    int preview;
+};
+
+
+// A single virtualised list covers the pad grid while digging through a pack.
+// The selected pad, tuning, envelope and level stay accessible underneath it.
+struct PadLibrary final : Component, private ListBoxModel
+{
+    PadLibrary (Processor& owner, Colour colour, std::function<void(int)> audition)
+        : processor (owner), accent (colour), onChoice (std::move (audition)),
+          kit ("Use kit sound", accent), done ("Done", accent), list ("Samples", this)
+    {
+        addAndMakeVisible (list);
+        addAndMakeVisible (search);
+        addAndMakeVisible (packs);
+        addAndMakeVisible (kit);
+        addAndMakeVisible (done);
+        list.setRowHeight (30);
+        list.setColour (ListBox::backgroundColourId, dark);
+        list.setMultipleSelectionEnabled (false);
+        search.setName ("Search samples");
+        search.setFont (type (16));
+        search.setTextToShowWhenEmpty ("Search by name or slot", muted);
+        search.onTextChange = [this] { filter(); };
+        search.onEscapeKey = [this] { setVisible (false); };
+        search.onReturnKey = [this]
+        {
+            if (! rows.empty()) list.selectRow (0);
+            list.grabKeyboardFocus();
+        };
+        packs.setName ("Sample pack");
+        packs.setScrollWheelEnabled (false);
+        packs.onChange = [this] { filter(); };
+        kit.setTooltip ("Restore only this pad from the current kit");
+        kit.onClick = [this] { choose (0); setVisible (false); };
+        done.onClick = [this] { setVisible (false); };
+    }
+    ~PadLibrary() override { list.setModel (nullptr); }
+
+    void open (int pad)
+    {
+        index = pad;
+        packs.clear (dontSendNotification);
+        StringArray groups;
+        for (const auto& entry : processor.personalPadChoices (index))
+            groups.addIfNotAlreadyThere (entry.group);
+        groups.sortNatural();
+        packs.addItem ("All packs", 1);
+        packs.addItemList (groups, 2);
+        packs.setSelectedId (1, dontSendNotification);
+        search.setText ({}, false);
+        filter();
+        setVisible (true);
+        toFront (false);
+        if (isShowing()) search.grabKeyboardFocus();
+    }
+    void filter()
+    {
+        const ScopedValueSetter<bool> block (updating, true);
+        const auto& choices = processor.personalPadChoices (index);
+        const auto state = processor.getExternalPadState (index);
+        const auto query = search.getText().trim();
+        const auto group = packs.getSelectedId() == 1 ? String() : packs.getText();
+        int active = -1;
+        rows.clear();
+        list.deselectAllRows();
+        for (int i = 0; i < (int) choices.size(); ++i)
+        {
+            const auto& item = choices[(size_t) i];
+            if (group.isNotEmpty() && item.group != group) continue;
+            if (query.isNotEmpty() && ! item.title.containsIgnoreCase (query)
+                && ! item.group.containsIgnoreCase (query) && String (i + 1) != query) continue;
+            if (state.personalSlot == i + 1) active = (int) rows.size();
+            rows.push_back (i + 1);
+        }
+        list.updateContent();
+        if (active >= 0) list.selectRow (active);
+        else list.setVerticalPosition (0.0);
+        kit.setEnabled (state.personalSlot != 0);
+        repaint();
+    }
+    void choose (int slot)
+    {
+        processor.selectPersonalPadSample (index, slot);
+        kit.setEnabled (slot != 0);
+        onChoice (index);
+    }
+    bool keyPressed (const KeyPress& key) override
+    {
+        if (key != KeyPress::escapeKey) return false;
+        setVisible (false);
+        return true;
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (14, 11);
+        auto bar = r.removeFromTop (35);
+        done.setBounds (bar.removeFromRight (79));
+        bar.removeFromRight (8);
+        kit.setBounds (bar.removeFromRight (132));
+        bar.removeFromRight (12);
+        packs.setBounds (bar.removeFromLeft (235));
+        bar.removeFromLeft (10);
+        search.setBounds (bar);
+        r.removeFromTop (10);
+        status = r.removeFromBottom (27);
+        list.setBounds (r);
+    }
+    void paint (Graphics& g) override
+    {
+        g.fillAll (canvas);
+        sheet (g, getLocalBounds(), panel, edge);
+        drawCaption (g, status, String (getNumRows()) + (getNumRows() == 1 ? " sound" : " sounds"),
+                     15, accent, Justification::centredLeft, true);
+        drawCaption (g, status, "Select to audition and assign     /     Double-click to close", 14, muted, Justification::centredRight);
+    }
+    void paintOverChildren (Graphics& g) override
+    {
+        if (rows.empty()) drawCaption (g, list.getBounds(), "No matching samples", 18, muted, Justification::centred);
+    }
+    int getNumRows() override { return (int) rows.size(); }
+    void paintListBoxItem (int row, Graphics& g, int width, int height, bool selected) override
+    {
+        if (! isPositiveAndBelow (row, getNumRows())) return;
+        const auto slot = rows[(size_t) row];
+        const auto& entry = processor.personalPadChoices (index)[(size_t) slot - 1];
+        g.fillAll (selected ? accent.withAlpha (.2f) : (row % 2 == 0 ? dark : panel));
+        if (selected) { g.setColour (accent); g.fillRect (0, 0, 3, height); }
+        auto r = Rect (0, 0, width, height).reduced (12, 0);
+        drawCaption (g, r.removeFromLeft (65), String (slot).paddedLeft ('0', 4), 14, selected ? accent : muted);
+        drawCaption (g, r.removeFromRight (225), entry.group, 14, muted, Justification::centredRight);
+        drawCaption (g, r, entry.title, 16, selected ? accent : ink, Justification::centredLeft, true);
+    }
+    void selectedRowsChanged (int row) override
+    {
+        if (! updating && isPositiveAndBelow (row, getNumRows())) choose (rows[(size_t) row]);
+    }
+    void listBoxItemDoubleClicked (int, const MouseEvent&) override { setVisible (false); }
+    void returnKeyPressed (int) override { setVisible (false); }
+
+    Processor& processor;
+    Colour accent;
+    std::function<void(int)> onChoice;
+    Key kit, done;
+    TextEditor search;
+    ComboBox packs;
+    std::vector<int> rows;
+    int index = 0;
+    bool updating = false;
+    Rect status;
+    ListBox list;
+};
+
+struct Control : Component
+{
+    Control (Processor& p, Style& lf, const String& id, const String& title, int preview = -1)
+        : name (title)
+    {
+        setName (id);
+        auto* parameter = p.apvts.getParameter (id);
+        jassert (parameter != nullptr);
+        if (auto* list = dynamic_cast<AudioParameterChoice*> (parameter))
+        {
+            combo = std::make_unique<ComboBox>();
+            combo->setName (title);
+            combo->setTooltip (id == "SESSIONVOICE" ? "Choose a Session voice for new notes, or Original to use the Source bank."
+                : id == "SAMPLEBANK" && p.apvts.getParameter ("SESSIONVOICE") != nullptr
+                ? "Select Original under Session to hear this bank." : parameter->getName (60));
+            combo->addItemList (list->choices, 1);
+            combo->setScrollWheelEnabled (false);
+            addAndMakeVisible (*combo);
+            choiceAttachment = std::make_unique<State::ComboBoxAttachment> (p.apvts, id, *combo);
+        }
+        else if (dynamic_cast<AudioParameterBool*> (parameter))
+        {
+            button = std::make_unique<Key> (title, lf.accent, Key::bypass);
+            button->setClickingTogglesState (true);
+            button->setTooltip (id == "OSCFULLNOTE"
+                ? "Bypass the timed note gate. Hold the note until MIDI note-off, then play the envelope release."
+                : parameter->getName (60));
+            addAndMakeVisible (*button);
+            buttonAttachment = std::make_unique<State::ButtonAttachment> (p.apvts, id, *button);
+        }
+        else if (parameter)
+        {
+            dial = std::make_unique<Dial> (id, title, p, preview);
+            if (id.startsWith ("MATRIX"))
+            {
+                dial->setSliderStyle (Slider::LinearHorizontal);
+                dial->setColour (Slider::thumbColourId, lf.accent);
+                dial->setColour (Slider::trackColourId, lf.accent.withAlpha (.6f));
+                dial->setMouseCursor (MouseCursor::LeftRightResizeCursor);
+            }
+            addAndMakeVisible (*dial);
+            sliderAttachment = std::make_unique<State::SliderAttachment> (p.apvts, id, *dial);
+            dial->setDoubleClickReturnValue (true, parameter->convertFrom0to1 (parameter->getDefaultValue()));
+            // Drag in perceptually useful increments without changing host automation.
+            if (id.startsWith ("CUTOFF")) dial->setSkewFactorFromMidPoint (1500.0);
+            else if (id == "PORTAMENTO" || id == "VIBDELAY" || id == "VIBFADE")
+                dial->setSkewFactorFromMidPoint (.16);
+            else if (id == "VIBDEPTH" || id == "WHEELDEPTH")
+                dial->setSkewFactorFromMidPoint (22.0);
+            else if (id == "OSCGATE" || id == "DELAYTIME") dial->setSkewFactorFromMidPoint (.4);
+            else if (dial->isTime() && dial->getMaximum() == 10) dial->setSkewFactorFromMidPoint (.35);
+        }
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        if (dial)
+        {
+            r.removeFromTop (dial->isHorizontal() ? 14 : 19);
+            dial->setBounds (r);
+            const auto width = jmin (92, r.getWidth());
+            const auto height = dial->isHorizontal() ? 16 : 19;
+            if (dial->getTextBoxWidth()!=width || dial->getTextBoxHeight()!=height)
+                dial->setTextBoxStyle (Slider::TextBoxBelow, false, width, height);
+        }
+        if (combo || button)
+        {
+            auto box = r.withSizeKeepingCentre (r.getWidth()-6, jmin (58, r.getHeight()));
+            label = box.removeFromTop (20);
+            box.removeFromBottom (3);
+            if (combo) combo->setBounds (box);
+            if (button) button->setBounds (box);
+        }
+    }
+    void paint (Graphics& g) override
+    {
+        if (dial)
+            drawCaption (g, getLocalBounds().removeFromTop (19), name, getWidth() < 82 ? 13.0f : 15.0f,
+                  ink, Justification::centred, true);
+        if (combo) drawCaption (g, label, name, 13.5f, muted, Justification::centredLeft, true);
+    }
+
+    String name;
+    Rect label;
+    std::unique_ptr<Dial> dial;
+    std::unique_ptr<ComboBox> combo;
+    std::unique_ptr<Key> button;
+    std::unique_ptr<State::SliderAttachment> sliderAttachment;
+    std::unique_ptr<State::ComboBoxAttachment> choiceAttachment;
+    std::unique_ptr<State::ButtonAttachment> buttonAttachment;
+};
+
+struct Envelope : Component, SettableTooltipClient
+{
+    Envelope (Processor& p, String prefix, Colour col)
+        : accent (col), meter(p.editorEnvelope[prefix=="AMP"?0u:1u])
+    {
+        int i = 0;
+        for (auto id : { "ATTACK", "DECAY", "SUSTAIN", "RELEASE" })
+        {
+            controls[(size_t)i] = p.apvts.getParameter (prefix + id);
+            params[(size_t)i++] = p.apvts.getRawParameterValue (prefix + id);
+        }
+        controls[4] = p.apvts.getParameter ("ENVCURVE");
+        params[4] = p.apvts.getRawParameterValue ("ENVCURVE");
+        params[5] = p.apvts.getRawParameterValue ("LOGENV");
+        setTooltip ("Drag attack, decay / sustain or release. Scroll for curve. Double-click to reset.");
+        setName (prefix+" envelope");
+        setComponentID ("mutagen.envelope."+prefix);
+        refresh();
+    }
+    ~Envelope() override { finish(); }
+    void refresh()
+    {
+        std::array<float, 6> values {};
+        for (size_t i = 0; i < values.size(); ++i) if (params[i]) values[i] = params[i]->load();
+        if (values != envelope) { envelope = values; repaint(); }
+        const float target=meter.exchange(0.f,std::memory_order_relaxed);
+        const float value=jmax(live*.76f,target);
+        if (value!=live) {live=value<.001f?0.f:value;repaint();}
+    }
+    Rectangle<float> bounds() const {return getLocalBounds().reduced(14,13).toFloat();}
+    int findHandle(Point<float> at) const
+    {
+        int best=-1;
+        float distance=16.f;
+        for (int i=0;i<3;++i)
+        {
+            const float d=points[(size_t)i].getDistanceFrom(at);
+            if(d<distance) {best=i;distance=d;}
+        }
+        return best;
+    }
+    void mouseMove (const MouseEvent& e) override
+    {
+        hover=findHandle(e.position);
+        setMouseCursor(hover<0?MouseCursor::NormalCursor:MouseCursor::DraggingHandCursor);
+        repaint();
+    }
+    void mouseExit (const MouseEvent&) override {hover=-1;repaint();}
+    void finish()
+    {
+        for (auto* control:active) if (control)control->endChangeGesture();
+        active={};drag=-1;
+    }
+    void mouseDown(const MouseEvent& e) override
+    {
+        finish();
+        drag=findHandle(e.position);
+        if(drag<0)return;
+        start=points[(size_t)drag];
+        active[0]=controls[drag==2?3u:(size_t)drag];
+        if(drag==1)active[1]=controls[2];
+        for(auto* control:active) if(control)
+        {
+            control->beginChangeGesture();
+            if(e.getNumberOfClicks()>1)control->setValueNotifyingHost(control->getDefaultValue());
+        }
+        if(e.getNumberOfClicks()>1)finish();
+        refresh();
+    }
+    void mouseDrag(const MouseEvent& e) override
+    {
+        if(drag<0 || !active[0])return;
+        const auto r=bounds();
+        const auto pt=start+e.getOffsetFromDragStart().toFloat()*(e.mods.isShiftDown()?.15f:1.f);
+        const float x=jlimit(.001f,.999f,(pt.x-r.getX())/r.getWidth());
+        const auto a=std::sqrt(envelope[0]), d=std::sqrt(envelope[1]), rel=std::sqrt(envelope[3]);
+        const auto seconds=drag==0?x*(d+rel+.8f)/(1.f-x)
+                         :drag==1?jmax(0.f,x*(rel+.8f)/(1.f-x)-a)
+                         :(1.f-x)*(a+d+.8f)/x;
+        active[0]->setValueNotifyingHost(active[0]->convertTo0to1(jlimit(.001f,10.f,seconds*seconds)));
+        if(active[1])
+        {
+            const float value=jlimit(0.f,1.f,(r.getBottom()-pt.y)/r.getHeight());
+            float lo=0.f, hi=1.f;
+            for(int i=0; i<18; ++i)
+            {
+                const auto v=(lo+hi)*.5f;
+                if(MusicalContour::classic(v,envelope[4])<value)lo=v;else hi=v;
+            }
+            active[1]->setValueNotifyingHost(envelope[5]>=.5f || value<=0 || value>=1?value:(lo+hi)*.5f);
+        }
+        refresh();
+    }
+    void mouseUp(const MouseEvent&) override {finish();repaint();}
+    void mouseWheelMove(const MouseEvent& e,const MouseWheelDetails& w) override
+    {
+        if(auto* shape=controls[4])
+        {
+            shape->beginChangeGesture();
+            shape->setValueNotifyingHost(jlimit(0.f,1.f,shape->getValue()+w.deltaY*(e.mods.isShiftDown()?.04f:.25f)));
+            shape->endChangeGesture(); refresh();
+        }
+    }
+    void paint (Graphics& g) override
+    {
+        auto b = getLocalBounds().reduced (4, 5);
+        sheet (g, b, dark, edge, 4);
+        const auto r = b.reduced (10, 8).toFloat();
+        g.setColour (edge);
+        for (int j=1; j<4; ++j) g.drawHorizontalLine (roundToInt (r.getY()+r.getHeight()*j/4), r.getX(), r.getRight());
+        const auto a = std::sqrt (envelope[0]), d = std::sqrt (envelope[1]), rel = std::sqrt (envelope[3]);
+        const auto scale = r.getWidth() / (a + d + rel + .8f);
+        MusicalContour contour;
+        contour.set (envelope[4]);
+        const bool logMode = envelope[5] >= .5f;
+        const auto level = [this,logMode] (float x) { return logMode ? x : MusicalContour::classic (x, envelope[4]); };
+        const float y = r.getBottom() - r.getHeight()*level (envelope[2]);
+        const Point<float> peak (r.getX() + a*scale, r.getY()), sustain (peak.x+d*scale, y), end (r.getRight()-rel*scale, y);
+        Path p;
+        p.startNewSubPath (r.getBottomLeft());
+        auto segment = [&] (float x0, float x1, float from, float to, bool rising)
+        {
+            for (int i = 1; i <= 64; ++i)
+            {
+                const float t = i / 64.0f;
+                float fraction = logMode ? (rising ? contour.attack (t) : 1.0f - contour.tail (t)) : t;
+                p.lineTo (x0 + (x1 - x0) * t, r.getBottom() - r.getHeight() * level (from + (to - from) * fraction));
+            }
+        };
+        segment (r.getX(), peak.x, 0, 1, true);
+        segment (peak.x, sustain.x, 1, envelope[2], false);
+        p.lineTo (end);
+        segment (end.x, r.getRight(), envelope[2], 0, false);
+        g.setColour (accent);
+        g.strokePath (p, PathStrokeType (1.8f));
+        p.closeSubPath();
+        g.setGradientFill (ColourGradient (accent.withAlpha (.25f), 0, r.getY(), accent.withAlpha (.02f), 0, r.getBottom(), false));
+        g.fillPath (p);
+        points={peak,sustain,end};
+        if(live>.001f)
+        {
+            const auto meterY=r.getBottom()-r.getHeight()*jlimit(0.f,1.f,live);
+            g.setColour(Colour(0xff71e7ca).withAlpha(.58f));
+            g.drawLine(r.getX(),meterY,r.getRight(),meterY,1.f);
+            g.fillRoundedRectangle(r.getRight()+3,meterY,3.f,r.getBottom()-meterY,1.5f);
+        }
+        for(int i=0;i<3;++i)
+        {
+            const auto centre=points[(size_t)i];
+            const float diameter=i==drag || i==hover?13.f:10.f;
+            const auto node=Rectangle<float>(diameter,diameter).withCentre(centre);
+            g.setColour(dark);g.fillEllipse(node.expanded(1.5f));
+            g.setColour(i==hover||i==drag?ink:accent);g.fillEllipse(node);
+            g.setColour(dark);g.fillEllipse(node.reduced(3));
+        }
+        const int focus=drag>=0?drag:hover;
+        if (focus>=0)
+        {
+            const String time=String(envelope[focus==2?3u:(size_t)focus]*1000.f,1)+" ms";
+            const String msg=focus==0?"Attack   "+time:focus==2?"Release   "+time:
+                  "Decay   "+time+"    Sustain   "+String(envelope[2]*100.f,1)+"%";
+            auto box=b.reduced(6,3).removeFromBottom(18);
+            g.setColour(dark.withAlpha(.91f));g.fillRoundedRectangle(box.toFloat(),3);
+            drawCaption(g,box,msg,12.5f,ink,Justification::centred,true);
+        }
+    }
+    Colour accent;
+    std::atomic<float>& meter;
+    std::array<RangedAudioParameter*,5> controls {};
+    std::array<RangedAudioParameter*,2> active {};
+    std::array<Point<float>,3> points {};
+    Point<float> start;
+    int hover=-1,drag=-1;
+    float live=0;
+    std::array<std::atomic<float>*, 6> params {};
+    std::array<float, 6> envelope {};
+};
+
+#include "SynthGraph.h"
+
+struct Group : Component
+{
+    Group (Processor& proc, Style& style, String title) : p (proc), lf (style), name (std::move (title)) {}
+    void add (const String& id, const String& title, float weight = 1.0f, int note = -1)
+    {
+        if (p.apvts.getParameter (id) == nullptr) return;
+        auto* item = controls.add (new Control (p, lf, id, title, note));
+        addAndMakeVisible (*item);
+        weights.push_back (weight);
+        total += weight;
+    }
+    void graph (String prefix)
+    {
+        curve = std::make_unique<Envelope> (p, prefix, lf.accent);
+        addAndMakeVisible (*curve);
+    }
+    void addDisplay(bool vocal=false)
+    {
+        display=std::make_unique<SynthGraph>(p,lf.accent,vocal);
+        addAndMakeVisible(*display);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (9, 5);
+        if (name.isNotEmpty())
+        {
+            auto top = r.removeFromTop (22);
+            if (action) action->setBounds (top.removeFromRight (178).reduced (0, 1));
+        }
+        if (display) display->setBounds(r);
+        if (curve) curve->setBounds (r.removeFromRight (roundToInt (r.getWidth()*.34f)));
+        float done = 0;
+        for (int i=0; i<controls.size(); ++i)
+        {
+            int x = roundToInt (r.getWidth()*done/total);
+            done += weights[(size_t)i];
+            controls[i]->setBounds (r.getX()+x, r.getY(), roundToInt (r.getWidth()*done/total)-x, r.getHeight());
+        }
+    }
+    void paint (Graphics& g) override
+    {
+        auto r = getLocalBounds();
+        sheet (g, r, panel, edge);
+        mutagenConsole::panel (g,r,.73f);
+        if (focusedOsc)
+        {
+            g.setColour (lf.accent.withAlpha (.85f));
+            g.drawRoundedRectangle (r.toFloat().reduced (1), 6, 1.5f);
+        }
+        if (name.isNotEmpty())
+        {
+            auto top = r.reduced (24, 5).removeFromTop (20);
+            drawCaption (g, top, name.toUpperCase(), 12.8f, lf.accent, Justification::centredLeft, true);
+            top.removeFromLeft (roundToInt (GlyphArrangement::getStringWidth (type (12.8f,true), name.toUpperCase())) + 12);
+            g.setColour (Colour (0xff555b60)); g.fillRect (top.withSizeKeepingCentre (top.getWidth(), 1));
+        }
+    }
+    Processor& p;
+    Style& lf;
+    String name;
+    bool focusedOsc = false;
+    std::unique_ptr<TextButton> action;
+    OwnedArray<Control> controls;
+    std::unique_ptr<Envelope> curve;
+    std::unique_ptr<SynthGraph> display;
+    float total = 0;
+    std::vector<float> weights;
+};
+
+struct Page : Component
+{
+    struct Row { int weight; std::vector<std::pair<Group*,int>> list; };
+    Page (Processor& proc, Style& style) : p(proc), lf(style) {}
+    void row (int weight) { rows.push_back ({weight,{}}); }
+    Group& group (String name, int weight = 1)
+    {
+        auto* g = groups.add (new Group (p, lf, name));
+        addAndMakeVisible (*g);
+        rows.back().list.emplace_back (g, weight);
+        return *g;
+    }
+    void resized() override
+    {
+        int total=0;
+        for (const auto& row : rows) total+=row.weight;
+        auto r = getLocalBounds();
+        int remaining = getHeight() - (int (rows.size()) - 1)*9;
+        for (const auto& row : rows)
+        {
+            const int height = remaining * row.weight / total;
+            auto band = r.removeFromTop (height);
+            remaining -= height; total -= row.weight;
+            r.removeFromTop (9);
+            int w=0;
+            for (const auto& group : row.list) w+=group.second;
+            int width = band.getWidth() - (int (row.list.size())-1)*9;
+            for (const auto& [group, weight] : row.list)
+            {
+                auto slice = width * weight / w;
+                group->setBounds (band.removeFromLeft (slice));
+                band.removeFromLeft (9);
+                width -= slice; w -= weight;
             }
         }
+    }
+    Processor& p;
+    Style& lf;
+    OwnedArray<Group> groups;
+    std::vector<Row> rows;
+};
+
+struct Pad final : Button
+{
+    Pad (String label, int midi, Colour a, bool big)
+        : Button (label), title (label), note (MidiMessage::getMidiNoteName (midi, true, true, 3)), accent (a), large (big)
+    {
+        setMouseCursor (MouseCursor::PointingHandCursor);
+        setTriggeredOnMouseDown (true);
+        setButtonText (title);
+    }
+    void paintButton (Graphics& g, bool over, bool pressed) override
+    {
+        auto b = getLocalBounds();
+        const bool on = getToggleState(), lit = pressed || flash > 0;
+        auto col = lit ? accent.withMultipliedBrightness (.94f) : (on ? panel.interpolatedWith (accent,.19f) : over ? soft.brighter (.1f) : soft);
+        mutagenConsole::press (g,b,accent,on,over,lit);
+        if (lit)
+        {
+            g.setColour(accent.withAlpha(.9f));
+            g.fillRoundedRectangle(b.toFloat().reduced(2),5.f);
+        }
+        const Colour fg = lit ? dark : ink;
+        if (large)
+        {
+            auto r=b.reduced (12,7);
+            auto head=r.removeFromTop (21);
+            drawCaption (g, head.removeFromRight (32), note, 13.5f, lit ? dark : accent, Justification::centredRight, true);
+            drawCaption (g,head,title,15.8f,fg,Justification::centredLeft,true);
+            drawCaption (g,r,sample,14,lit ? dark : muted);
+            auto strip = r.removeFromBottom (3).toFloat();
+            g.setColour (dark.withAlpha (.35f)); g.fillRoundedRectangle (strip,1.5f);
+            g.setColour (lit ? dark : accent.withAlpha (on ? 1.f : .62f));
+            g.fillRoundedRectangle (strip.withWidth (strip.getWidth()*level),1.5f);
+        }
         else
         {
-            combo.setVisible (true);
-            combo.setBounds (area);
+            drawCaption (g,b.removeFromTop (getHeight()/2).translated (0,2),title,13.4f,fg,Justification::centred,true);
+            drawCaption (g,b,note,12.5f,lit ? dark : accent,Justification::centred,true);
         }
-        return;
     }
+    void pulse() { flash=Time::getMillisecondCounterHiRes()+125.; repaint(); }
+    void tick(double now) { if (flash>0 && now>=flash) {flash=0; repaint();} }
+    String title,note,sample;
+    Colour accent;
+    bool large;
+    float level = 0;
+    double flash = 0;
+};
 
-    auto area = getLocalBounds().reduced (scaledInt (theme.tribute909 ? 8.0f : 12.0f, scale));
-    titleLabel.setBounds (area.removeFromTop (scaledInt (theme.tribute909 ? 18.0f : 20.0f, scale)));
-    hintLabel.setBounds (area.removeFromTop (scaledInt (theme.tribute909 ? 14.0f : 18.0f, scale)));
-    combo.setBounds (area.removeFromTop (scaledInt (theme.tribute909 ? 28.0f : 32.0f, scale)));
+Colour accentFor (const String& name)
+{
+    if (name.contains ("Drum") || name.contains ("808") || name.contains ("303")) return Colour (0xffffb36c);
+    if (name.contains ("Virus")) return Colour (0xff9eb4ff);
+    if (name.contains ("Synth") || name.contains ("Sampler")) return Colour (0xff6fe0ca);
+    return Colour (0xffe8c593);
+}
 }
 
-void AdvancedVSTiAudioProcessorEditor::ChoiceCard::syncButtonsFromCombo()
+
+class AdvancedVSTiAudioProcessorEditor::Surface final : public Component, private AsyncUpdater
 {
-    const auto selected = combo.getSelectedId();
-    for (int index = 0; index < optionButtons.size(); ++index)
-        optionButtons[index]->setToggleState (selected == index + 1, juce::dontSendNotification);
-}
-
-AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::GraphicEqBandControl (Theme themeToUse)
-    : theme (std::move (themeToUse))
-{
-    slider.setSliderStyle (juce::Slider::LinearVertical);
-    slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-    slider.setColour (juce::Slider::backgroundColourId, theme.panel.brighter (0.04f));
-    slider.setColour (juce::Slider::trackColourId, theme.panelEdge.withAlpha (0.62f));
-    slider.setColour (juce::Slider::thumbColourId, theme.accent.brighter (0.18f));
-    slider.setColour (juce::Slider::rotarySliderFillColourId, theme.accent);
-    slider.setColour (juce::Slider::rotarySliderOutlineColourId, theme.panelEdge);
-    slider.setMouseDragSensitivity (180);
-    slider.onValueChange = [this] { updateValueLabel(); };
-    addAndMakeVisible (slider);
-
-    valueLabel.setJustificationType (juce::Justification::centred);
-    valueLabel.setColour (juce::Label::textColourId, theme.text.withAlpha (0.94f));
-    valueLabel.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (valueLabel);
-
-    bandLabel.setJustificationType (juce::Justification::centred);
-    bandLabel.setColour (juce::Label::textColourId, theme.hint.withAlpha (0.96f));
-    bandLabel.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (bandLabel);
-
-    updateMetrics();
-    updateValueLabel();
-}
-
-void AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::setScale (float scaleFactor)
-{
-    scale = juce::jlimit (0.72f, 1.4f, scaleFactor);
-    updateMetrics();
-    resized();
-}
-
-void AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::setBandLabel (const juce::String& text)
-{
-    bandLabel.setText (text, juce::dontSendNotification);
-}
-
-void AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::setBandLabelVisible (bool shouldBeVisible)
-{
-    bandLabelVisible = shouldBeVisible;
-    bandLabel.setVisible (shouldBeVisible);
-}
-
-void AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::setValueLabelVisible (bool shouldBeVisible)
-{
-    valueLabelVisible = shouldBeVisible;
-    valueLabel.setVisible (shouldBeVisible);
-}
-
-void AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::updateMetrics()
-{
-    valueLabel.setFont (juce::Font (9.2f * scale, juce::Font::bold));
-    bandLabel.setFont (juce::Font (8.4f * scale, juce::Font::plain));
-}
-
-void AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::updateValueLabel()
-{
-    const auto value = slider.getValue();
-    juce::String text;
-    if (std::abs (value) < 0.05)
-        text = "0.0";
-    else if (value > 0.0)
-        text = "+" + juce::String (value, 1);
-    else
-        text = juce::String (value, 1);
-
-    valueLabel.setText (text, juce::dontSendNotification);
-}
-
-void AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::paint (juce::Graphics& g)
-{
-    auto area = getLocalBounds().toFloat().reduced (1.0f);
-    const auto radius = scaledFloat (10.0f, scale);
-    g.setColour (theme.panel.withAlpha (0.94f));
-    g.fillRoundedRectangle (area, radius);
-    g.setColour (theme.panelEdge.withAlpha (0.72f));
-    g.drawRoundedRectangle (area, radius, 1.0f);
-
-    auto meterArea = area.reduced (scaledFloat (6.0f, scale), scaledFloat (18.0f, scale));
-    meterArea.removeFromTop (scaledFloat (12.0f, scale));
-    meterArea.removeFromBottom (scaledFloat (16.0f, scale));
-    const auto zeroY = juce::jmap (0.5f, meterArea.getBottom(), meterArea.getY());
-    g.setColour (theme.text.withAlpha (0.16f));
-    g.drawHorizontalLine (juce::roundToInt (zeroY), meterArea.getX(), meterArea.getRight());
-}
-
-void AdvancedVSTiAudioProcessorEditor::GraphicEqBandControl::resized()
-{
-    auto area = getLocalBounds().reduced (scaledInt (4.0f, scale));
-    const int valueHeight = valueLabelVisible ? scaledInt (16.0f, scale) : 0;
-    const int labelHeight = bandLabelVisible ? scaledInt (14.0f, scale) : 0;
-    valueLabel.setBounds (valueLabelVisible ? area.removeFromTop (valueHeight) : juce::Rectangle<int> {});
-    if (valueHeight > 0)
-        area.removeFromTop (scaledInt (2.0f, scale));
-    bandLabel.setBounds (bandLabelVisible ? area.removeFromBottom (labelHeight) : juce::Rectangle<int> {});
-    if (labelHeight > 0)
-        area.removeFromBottom (scaledInt (2.0f, scale));
-    slider.setBounds (area);
-}
-
-AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::ParametricEqBandControl (Theme themeToUse, int bandNumber)
-    : theme (std::move (themeToUse))
-{
-    bandLabel.setText ("BAND " + juce::String (bandNumber), juce::dontSendNotification);
-    bandLabel.setJustificationType (juce::Justification::centred);
-    bandLabel.setColour (juce::Label::textColourId, theme.text.withAlpha (0.96f));
-    bandLabel.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (bandLabel);
-
-    configureTitleLabel (freqTitleLabel, "FREQ");
-    configureTitleLabel (gainTitleLabel, "GAIN");
-    configureTitleLabel (qTitleLabel, "Q");
-    configureValueLabel (freqValueLabel);
-    configureValueLabel (gainValueLabel);
-    configureValueLabel (qValueLabel);
-
-    configureSlider (freqSlider);
-    configureSlider (gainSlider);
-    configureSlider (qSlider);
-    addAndMakeVisible (freqSlider);
-    addAndMakeVisible (gainSlider);
-    addAndMakeVisible (qSlider);
-
-    freqSlider.onValueChange = [this] { updateValueLabels(); };
-    gainSlider.onValueChange = [this] { updateValueLabels(); };
-    qSlider.onValueChange = [this] { updateValueLabels(); };
-
-    updateMetrics();
-    updateValueLabels();
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::setScale (float scaleFactor)
-{
-    scale = juce::jlimit (0.76f, 1.3f, scaleFactor);
-    updateMetrics();
-    resized();
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::setBandTitle (const juce::String& text)
-{
-    bandLabel.setText (text, juce::dontSendNotification);
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::configureSlider (juce::Slider& sliderToConfigure)
-{
-    sliderToConfigure.setSliderStyle (juce::Slider::LinearVertical);
-    sliderToConfigure.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-    sliderToConfigure.setColour (juce::Slider::backgroundColourId, theme.panel.brighter (0.03f));
-    sliderToConfigure.setColour (juce::Slider::trackColourId, theme.panelEdge.withAlpha (0.68f));
-    sliderToConfigure.setColour (juce::Slider::thumbColourId, theme.accent.brighter (0.12f));
-    sliderToConfigure.setColour (juce::Slider::rotarySliderFillColourId, theme.accent);
-    sliderToConfigure.setColour (juce::Slider::rotarySliderOutlineColourId, theme.panelEdge);
-    sliderToConfigure.setMouseDragSensitivity (185);
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::configureValueLabel (juce::Label& label)
-{
-    label.setJustificationType (juce::Justification::centred);
-    label.setColour (juce::Label::textColourId, theme.hint.withAlpha (0.98f));
-    label.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (label);
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::configureTitleLabel (juce::Label& label, const juce::String& text)
-{
-    label.setText (text, juce::dontSendNotification);
-    label.setJustificationType (juce::Justification::centred);
-    label.setColour (juce::Label::textColourId, theme.text.withAlpha (0.92f));
-    label.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (label);
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::updateMetrics()
-{
-    bandLabel.setFont (juce::Font (10.0f * scale, juce::Font::bold));
-    for (auto* title : { &freqTitleLabel, &gainTitleLabel, &qTitleLabel })
-        title->setFont (juce::Font (8.4f * scale, juce::Font::bold));
-    for (auto* value : { &freqValueLabel, &gainValueLabel, &qValueLabel })
-        value->setFont (juce::Font (8.4f * scale, juce::Font::plain));
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::updateValueLabels()
-{
-    freqValueLabel.setText (formatEqFrequencyLabel (static_cast<float> (freqSlider.getValue())), juce::dontSendNotification);
-
-    const auto gainValue = gainSlider.getValue();
-    juce::String gainText;
-    if (std::abs (gainValue) < 0.05)
-        gainText = "0.0";
-    else if (gainValue > 0.0)
-        gainText = "+" + juce::String (gainValue, 1);
-    else
-        gainText = juce::String (gainValue, 1);
-    gainValueLabel.setText (gainText, juce::dontSendNotification);
-    qValueLabel.setText (juce::String (qSlider.getValue(), 2), juce::dontSendNotification);
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::layoutMiniStrip (juce::Rectangle<int> area,
-                                                                                  juce::Label& titleLabelToLayout,
-                                                                                  juce::Slider& sliderToLayout,
-                                                                                  juce::Label& valueLabelToLayout)
-{
-    titleLabelToLayout.setBounds (area.removeFromTop (scaledInt (14.0f, scale)));
-    area.removeFromTop (scaledInt (4.0f, scale));
-    valueLabelToLayout.setBounds (area.removeFromBottom (scaledInt (14.0f, scale)));
-    area.removeFromBottom (scaledInt (3.0f, scale));
-    sliderToLayout.setBounds (area);
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::paint (juce::Graphics& g)
-{
-    auto area = getLocalBounds().toFloat().reduced (1.0f);
-    const auto radius = scaledFloat (14.0f, scale);
-    g.setColour (theme.panel.withAlpha (0.95f));
-    g.fillRoundedRectangle (area, radius);
-    g.setColour (theme.panelEdge.withAlpha (0.72f));
-    g.drawRoundedRectangle (area, radius, 1.0f);
-
-    auto inner = area.reduced (scaledFloat (12.0f, scale), scaledFloat (36.0f, scale));
-    g.setColour (theme.text.withAlpha (0.08f));
-    const auto stripWidth = inner.getWidth() / 3.0f;
-    g.drawLine (inner.getX() + stripWidth, inner.getY(), inner.getX() + stripWidth, inner.getBottom(), 1.0f);
-    g.drawLine (inner.getX() + stripWidth * 2.0f, inner.getY(), inner.getX() + stripWidth * 2.0f, inner.getBottom(), 1.0f);
-}
-
-void AdvancedVSTiAudioProcessorEditor::ParametricEqBandControl::resized()
-{
-    auto area = getLocalBounds().reduced (scaledInt (8.0f, scale));
-    bandLabel.setBounds (area.removeFromTop (scaledInt (18.0f, scale)));
-    area.removeFromTop (scaledInt (6.0f, scale));
-
-    const int columnGap = scaledInt (8.0f, scale);
-    const int stripWidth = (area.getWidth() - columnGap * 2) / 3;
-    auto freqArea = area.removeFromLeft (stripWidth);
-    area.removeFromLeft (columnGap);
-    auto gainArea = area.removeFromLeft (stripWidth);
-    area.removeFromLeft (columnGap);
-    auto qArea = area;
-
-    layoutMiniStrip (freqArea, freqTitleLabel, freqSlider, freqValueLabel);
-    layoutMiniStrip (gainArea, gainTitleLabel, gainSlider, gainValueLabel);
-    layoutMiniStrip (qArea, qTitleLabel, qSlider, qValueLabel);
-}
-
-AdvancedVSTiAudioProcessorEditor::DrumPad::DrumPad (
-    AccentLookAndFeel& lf,
-    const juce::String& titleText,
-    const juce::String& noteText)
-    : lookAndFeel (lf)
-{
-    const bool compactVecPad = lf.theme.vecPadMachine;
-    auto configurePadSlider = [this, compactVecPad, &lf] (PreviewSlider& targetSlider, const juce::String& tooltip)
+public:
+    explicit Surface (Processor& owner)
+        : p (owner), name (p.getName().fromFirstOccurrenceOf ("AI ", false, false)),
+          lf (accentFor (p.getName())), prev ("Previous", lf.accent, Key::back),
+          next ("Next", lf.accent, Key::next), listen ("Audition", lf.accent, Key::listen),
+          panic ("Stop", lf.accent, Key::stop), lower ("Octave down", lf.accent, Key::back),
+          upper ("Octave up", lf.accent, Key::next), hold ("Hold",lf.accent,Key::bypass),
+          random ("Random",lf.accent), bypassAutomation ("Bypass automation",lf.accent,Key::bypass),
+          browse ("Browse", lf.accent), kickPage ("Kick synth", lf.accent), tips (this, 550)
     {
-        targetSlider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-        targetSlider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, compactVecPad ? 42 : (lf.theme.tribute909 ? 52 : 58), compactVecPad ? 16 : 20);
-        targetSlider.setLookAndFeel (&lookAndFeel);
-        targetSlider.setColour (juce::Slider::textBoxTextColourId, lf.theme.text);
-        targetSlider.setColour (juce::Slider::textBoxBackgroundColourId, lf.theme.tribute909 ? lf.theme.faceplate.brighter (0.08f) : lf.theme.panel.brighter (0.08f));
-        targetSlider.setColour (juce::Slider::textBoxOutlineColourId, lf.theme.tribute909 ? lf.theme.trim : lf.theme.panelEdge);
-        targetSlider.setColour (juce::Slider::textBoxHighlightColourId, lf.theme.accent.withAlpha (0.16f));
-        targetSlider.setMouseDragSensitivity (compactVecPad ? 190 : 160);
-        targetSlider.setTooltip (tooltip);
-        addAndMakeVisible (targetSlider);
-    };
-    auto configureFooterLabel = [this, compactVecPad, &lf] (juce::Label& label, const juce::String& text)
-    {
-        label.setText (text, juce::dontSendNotification);
-        label.setJustificationType (juce::Justification::centred);
-        label.setFont (juce::Font (juce::FontOptions { compactVecPad ? 8.0f : 8.8f, juce::Font::bold }));
-        label.setColour (juce::Label::textColourId, lf.theme.hint.brighter (0.4f));
-        label.setInterceptsMouseClicks (false, false);
-        label.setVisible (false);
-        addAndMakeVisible (label);
-    };
-
-    titleLabel.setText (titleText, juce::dontSendNotification);
-    titleLabel.setJustificationType (juce::Justification::centred);
-    titleLabel.setFont (juce::Font (juce::FontOptions { compactVecPad ? 11.5f : (lf.theme.tribute909 ? 12.0f : 13.0f), juce::Font::bold }));
-    titleLabel.setColour (juce::Label::textColourId, lf.theme.tribute909 ? lf.theme.legend : lf.theme.text);
-    titleLabel.setMinimumHorizontalScale (0.7f);
-    titleLabel.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (titleLabel);
-
-    noteLabel.setText (noteText, juce::dontSendNotification);
-    noteLabel.setJustificationType (juce::Justification::centred);
-    noteLabel.setFont (juce::Font (juce::FontOptions { compactVecPad ? 8.8f : (lf.theme.tribute909 ? 9.5f : 10.5f), juce::Font::plain }));
-    noteLabel.setColour (juce::Label::textColourId, lf.theme.tribute909 ? lf.theme.panelEdge.darker (0.42f) : lf.theme.hint);
-    noteLabel.setInterceptsMouseClicks (false, false);
-    addAndMakeVisible (noteLabel);
-
-    presetLabel.setJustificationType (juce::Justification::centred);
-    presetLabel.setFont (juce::Font (juce::FontOptions { compactVecPad ? 8.3f : 9.0f, juce::Font::bold }));
-    presetLabel.setColour (juce::Label::textColourId, lf.theme.accent.brighter (0.25f));
-    presetLabel.setInterceptsMouseClicks (false, false);
-    presetLabel.setVisible (false);
-    addAndMakeVisible (presetLabel);
-
-    sampleLabel.setJustificationType (juce::Justification::centred);
-    sampleLabel.setFont (juce::Font (juce::FontOptions { compactVecPad ? 10.8f : 10.5f, juce::Font::bold }));
-    sampleLabel.setColour (juce::Label::textColourId, lf.theme.text);
-    sampleLabel.setMinimumHorizontalScale (compactVecPad ? 0.58f : 0.66f);
-    sampleLabel.setInterceptsMouseClicks (false, false);
-    sampleLabel.setVisible (false);
-    addAndMakeVisible (sampleLabel);
-
-    configurePadSlider (slider, compactVecPad ? "Click to audition, drag to set level" : "Drag to set level");
-    configurePadSlider (sustainSlider, "Click to audition, drag to set sustain time");
-    configurePadSlider (releaseSlider, "Click to audition, drag to set release time");
-    sustainSlider.setVisible (false);
-    releaseSlider.setVisible (false);
-    configureFooterLabel (levelLabel, "LVL");
-    configureFooterLabel (sustainLabel, "SUS");
-    configureFooterLabel (releaseLabel, "REL");
-
-    auto configureButton = [this] (juce::TextButton& button)
-    {
-        button.setColour (juce::TextButton::buttonColourId, lookAndFeel.theme.panel.brighter (lookAndFeel.theme.vecPadMachine ? 0.16f : 0.08f));
-        button.setColour (juce::TextButton::buttonOnColourId, lookAndFeel.theme.accent.withAlpha (0.75f));
-        button.setColour (juce::TextButton::textColourOffId, lookAndFeel.theme.text);
-        button.setColour (juce::TextButton::textColourOnId, lookAndFeel.theme.background);
-        button.setVisible (false);
-        addAndMakeVisible (button);
-    };
-
-    configureButton (leftButton);
-    configureButton (rightButton);
-    leftButton.onClick = [this]
-    {
-        if (onStepLeftRequested != nullptr)
-            onStepLeftRequested();
-    };
-    rightButton.onClick = [this]
-    {
-        if (onStepRightRequested != nullptr)
-            onStepRightRequested();
-    };
-}
-
-void AdvancedVSTiAudioProcessorEditor::DrumPad::mouseDown (const juce::MouseEvent& event)
-{
-    if (event.mods.isLeftButtonDown() && onPreviewRequested != nullptr)
-        onPreviewRequested();
-}
-
-void AdvancedVSTiAudioProcessorEditor::DrumPad::paint (juce::Graphics& g)
-{
-    auto area = getLocalBounds().toFloat().reduced (1.0f);
-
-    if (lookAndFeel.theme.tribute909)
-    {
-        g.setColour (lookAndFeel.theme.faceplate.withAlpha (0.98f));
-        g.fillRoundedRectangle (area, 8.0f);
-        g.setColour (lookAndFeel.theme.panelEdge);
-        g.drawRoundedRectangle (area, 8.0f, 1.0f);
-
-        auto header = area.removeFromTop (34.0f);
-        g.setColour (lookAndFeel.theme.panelEdge);
-        g.fillRoundedRectangle (header, 6.0f);
-        g.setColour (lookAndFeel.theme.accent.withAlpha (0.92f));
-        g.fillRect (header.removeFromBottom (2.0f));
-        return;
-    }
-
-    if (lookAndFeel.theme.vecPadMachine)
-    {
-        g.setColour (lookAndFeel.theme.background.darker (0.08f));
-        g.fillRoundedRectangle (area, 18.0f);
-
-        auto shell = area.reduced (8.0f);
-        juce::ColourGradient shellFill (lookAndFeel.theme.panel.brighter (0.08f), shell.getTopLeft(),
-                                        lookAndFeel.theme.panel.darker (0.22f), shell.getBottomRight(), false);
-        g.setGradientFill (shellFill);
-        g.fillRoundedRectangle (shell, 16.0f);
-        g.setColour (lookAndFeel.theme.panelEdge.withAlpha (0.9f));
-        g.drawRoundedRectangle (shell, 16.0f, 1.2f);
-
-        auto padFace = shell.reduced (10.0f, 12.0f).withTrimmedTop (30.0f).withTrimmedBottom (showEnvelopeControls ? 82.0f : 50.0f);
-        juce::ColourGradient faceFill (lookAndFeel.theme.panel.brighter (0.24f), padFace.getTopLeft(),
-                                       lookAndFeel.theme.panel.darker (0.28f), padFace.getBottomRight(), false);
-        g.setGradientFill (faceFill);
-        g.fillRoundedRectangle (padFace, 14.0f);
-        g.setColour (lookAndFeel.theme.accent.withAlpha (0.18f));
-        g.fillRoundedRectangle (padFace.reduced (8.0f, 8.0f).removeFromTop (padFace.getHeight() * 0.32f), 10.0f);
-        g.setColour (lookAndFeel.theme.panelEdge.brighter (0.2f));
-        g.drawRoundedRectangle (padFace, 14.0f, 1.0f);
-        return;
-    }
-
-    juce::ColourGradient padFill (lookAndFeel.theme.panel.brighter (0.18f), area.getTopLeft(),
-                                  lookAndFeel.theme.panel.darker (0.16f), area.getBottomRight(), false);
-    g.setGradientFill (padFill);
-    g.fillRoundedRectangle (area, 20.0f);
-
-    g.setColour (lookAndFeel.theme.accentGlow.withAlpha (0.18f));
-    g.fillRoundedRectangle (area.reduced (10.0f, 8.0f).removeFromTop (40.0f), 12.0f);
-
-    g.setColour (lookAndFeel.theme.panelEdge);
-    g.drawRoundedRectangle (area, 20.0f, 1.2f);
-
-    g.setColour (lookAndFeel.theme.accent.withAlpha (0.6f));
-    g.fillRoundedRectangle (area.reduced (14.0f).removeFromBottom (4.0f), 2.0f);
-}
-
-void AdvancedVSTiAudioProcessorEditor::DrumPad::setSampleInfo (const juce::String& presetText, const juce::String& sampleText)
-{
-    presetLabel.setText (presetText, juce::dontSendNotification);
-    presetLabel.setVisible (presetText.isNotEmpty());
-    sampleLabel.setText (sampleText, juce::dontSendNotification);
-    sampleLabel.setVisible (sampleText.isNotEmpty());
-    resized();
-}
-
-void AdvancedVSTiAudioProcessorEditor::DrumPad::setStepperVisible (bool shouldShowStepper)
-{
-    showStepper = shouldShowStepper;
-    leftButton.setVisible (shouldShowStepper);
-    rightButton.setVisible (shouldShowStepper);
-    presetLabel.setVisible (shouldShowStepper && presetLabel.getText().isNotEmpty());
-    sampleLabel.setVisible (shouldShowStepper && sampleLabel.getText().isNotEmpty());
-    resized();
-}
-
-void AdvancedVSTiAudioProcessorEditor::DrumPad::setStepperEnabled (bool canStepLeft, bool canStepRight)
-{
-    leftButton.setEnabled (canStepLeft);
-    rightButton.setEnabled (canStepRight);
-}
-
-void AdvancedVSTiAudioProcessorEditor::DrumPad::setEnvelopeControlsVisible (bool shouldShowEnvelopeControls)
-{
-    showEnvelopeControls = shouldShowEnvelopeControls;
-    sustainSlider.setVisible (shouldShowEnvelopeControls);
-    releaseSlider.setVisible (shouldShowEnvelopeControls);
-    levelLabel.setVisible (shouldShowEnvelopeControls);
-    sustainLabel.setVisible (shouldShowEnvelopeControls);
-    releaseLabel.setVisible (shouldShowEnvelopeControls);
-    resized();
-}
-
-void AdvancedVSTiAudioProcessorEditor::DrumPad::resized()
-{
-    const bool compactVecPad = lookAndFeel.theme.vecPadMachine;
-    auto area = getLocalBounds().reduced (lookAndFeel.theme.tribute909 ? 8 : (compactVecPad ? 8 : 12));
-    titleLabel.setBounds (area.removeFromTop (lookAndFeel.theme.tribute909 ? 18 : (compactVecPad ? 18 : 20)));
-    noteLabel.setBounds (area.removeFromTop (lookAndFeel.theme.tribute909 ? 12 : (compactVecPad ? 12 : 16)));
-
-    if (showStepper)
-    {
-        area.removeFromTop (compactVecPad ? 2 : 4);
-        presetLabel.setBounds (area.removeFromTop (compactVecPad ? 12 : 14));
-        sampleLabel.setBounds (area.removeFromTop (compactVecPad ? 18 : 24));
-        auto footer = area.removeFromBottom (showEnvelopeControls ? (compactVecPad ? 86 : 96) : (compactVecPad ? 46 : 54));
-
-        if (showEnvelopeControls)
+        if (name.isEmpty()) name = p.getName();
+        setLookAndFeel (&lf);
+        setOpaque (true);
+        vec = p.isVec1DrumPadFlavor();
+        drum = !vec && (name.contains ("Drum") || name.contains ("808"));
+        virus = p.getName().contains ("Virus");
+        if (virus) name = "Virus Synth";
+        pad = name == "Pad Synth";
+        acid = name.contains ("303");
+        if (vec) name = "VEC1 Drum Pads";
+        for (auto* k : { &prev, &next, &listen, &panic }) addAndMakeVisible (*k);
+        prev.setTooltip (vec ? "Previous sample" : "Previous preset");
+        next.setTooltip (vec ? "Next sample" : "Next preset");
+        prev.onClick = [this]{ step (-1); };
+        next.onClick = [this]{ step (1); };
+        listen.setTriggeredOnMouseDown (true);
+        panic.setTriggeredOnMouseDown (true);
+        listen.setTooltip ("Play a preview through this track");
+        listen.onClick = [this]
         {
-            auto stepperRow = footer.removeFromTop (compactVecPad ? 18 : 22);
-            auto buttonArea = juce::Rectangle<int> (compactVecPad ? 52 : 64, stepperRow.getHeight()).withCentre (stepperRow.getCentre());
-            leftButton.setBounds (buttonArea.removeFromLeft (compactVecPad ? 22 : 28));
-            buttonArea.removeFromLeft (compactVecPad ? 6 : 8);
-            rightButton.setBounds (buttonArea.removeFromLeft (compactVecPad ? 22 : 28));
-
-            footer.removeFromTop (compactVecPad ? 10 : 12);
-            auto sliderArea = footer.reduced (compactVecPad ? 0 : 2, 0);
-            const int spacing = compactVecPad ? 4 : 6;
-            const int sliderWidth = (sliderArea.getWidth() - (spacing * 2)) / 3;
-            auto layoutSliderWithLabel = [] (juce::Rectangle<int> bounds, juce::Label& label, PreviewSlider& targetSlider)
+            if (vec || drum) fire (selectedPad);
+            else if (name == "Sampler")
             {
-                auto labelBounds = bounds.removeFromTop (10);
-                label.setBounds (labelBounds);
-                targetSlider.setBounds (bounds);
-            };
-
-            auto levelArea = sliderArea.removeFromLeft (sliderWidth);
-            layoutSliderWithLabel (levelArea, levelLabel, slider);
-            sliderArea.removeFromLeft (spacing);
-            auto sustainArea = sliderArea.removeFromLeft (sliderWidth);
-            layoutSliderWithLabel (sustainArea, sustainLabel, sustainSlider);
-            sliderArea.removeFromLeft (spacing);
-            layoutSliderWithLabel (sliderArea, releaseLabel, releaseSlider);
-        }
-        else
-        {
-            auto buttonArea = footer.removeFromLeft (compactVecPad ? 52 : 64);
-            leftButton.setBounds (buttonArea.removeFromLeft (compactVecPad ? 22 : 28));
-            buttonArea.removeFromLeft (compactVecPad ? 6 : 8);
-            rightButton.setBounds (buttonArea.removeFromLeft (compactVecPad ? 22 : 28));
-            slider.setBounds (footer.removeFromRight (compactVecPad ? 60 : 70).reduced (0, compactVecPad ? 1 : 2));
-        }
-        return;
-    }
-
-    presetLabel.setBounds ({});
-    sampleLabel.setBounds ({});
-    leftButton.setBounds ({});
-    rightButton.setBounds ({});
-    levelLabel.setBounds ({});
-    sustainLabel.setBounds ({});
-    releaseLabel.setBounds ({});
-    sustainSlider.setBounds ({});
-    releaseSlider.setBounds ({});
-    area.removeFromTop (lookAndFeel.theme.tribute909 ? 0 : (compactVecPad ? 1 : 2));
-    slider.setBounds (area.reduced (lookAndFeel.theme.tribute909 ? 2 : (compactVecPad ? 4 : 6), 0));
-}
-
-AdvancedVSTiAudioProcessorEditor::AdvancedVSTiAudioProcessorEditor (AdvancedVSTiAudioProcessor& p)
-    : AudioProcessorEditor (&p),
-      audioProcessor (p),
-      theme (buildTheme()),
-      lookAndFeel (theme),
-      tooltipWindow (this, 250)
-{
-    if (isTributeVirus() || usesFixedInstrumentLayout())
-    {
-        startTimerHz (15);
-    }
-    else if (audioProcessor.isVec1DrumPadFlavor())
-    {
-        startTimerHz (12);
-    }
-
-    if (isTribute909() && normalizedPluginName (audioProcessor).contains ("drum"))
-    {
-#if AIMS_HAS_TR909_IMAGE
-        backgroundImage = juce::ImageCache::getFromMemory (BinaryData::tr9092_jpg, BinaryData::tr9092_jpgSize);
-#endif
-    }
-
-    buildEditor();
-    if (isTributeVirus())
-    {
-        updateVirusOscillatorBindings();
-        updateVirusModulatorBindings();
-        refreshVirusShiftAwareKnobBindings();
-        syncVirusPanelButtons();
-    }
-
-    int defaultWidth = 1040;
-    int defaultHeight = 640;
-    int minWidth = 820;
-    int minHeight = 520;
-    int maxWidth = 2200;
-    int maxHeight = 1600;
-
-    if (isTribute303())
-    {
-        defaultWidth = 1020;
-        defaultHeight = 430;
-        minWidth = 860;
-        minHeight = 380;
-        maxWidth = 1800;
-        maxHeight = 980;
-    }
-    else if (isTributeVirus())
-    {
-        defaultWidth = kVirusTemplateWidth;
-        defaultHeight = kVirusTemplateHeight;
-        minWidth = kVirusTemplateWidth;
-        minHeight = kVirusTemplateHeight;
-        maxWidth = kVirusTemplateWidth;
-        maxHeight = kVirusTemplateHeight;
-    }
-    else if (usesFixedInstrumentLayout())
-    {
-        if (isTribute909())
-        {
-            const int choiceRowWidth = choiceCards.isEmpty()
-                                           ? 0
-                                           : (choiceCards.size() * kFixedDrumChoiceWidth)
-                                                 + ((choiceCards.size() - 1) * kFixedDrumChoiceGap)
-                                                 + (kFixedInstrumentOuterPadding * 2);
-            defaultWidth = juce::jmax (kFixedDrumMachineWidth, choiceRowWidth);
-            defaultHeight = kFixedInstrumentOuterPadding
-                            + kFixedDrumHeroHeight
-                            + kFixedDrumHeroGap
-                            + (choiceCards.isEmpty() ? 0 : (kFixedDrumChoiceHeight + kFixedDrumChoiceBottomGap))
-                            + (kFixedDrumSectionHeight * 3)
-                            + (kFixedDrumSectionRowGap * 2)
-                            + 24;
-        }
-        else
-        {
-            const bool nativeFxLayout = audioProcessor.isNativeFxFlavor();
-            const int heroHeight = nativeFxLayout ? kFixedInstrumentFxHeroHeight : kFixedInstrumentHeroHeight;
-            const int heroGap = nativeFxLayout ? kFixedInstrumentFxHeroGap : kFixedInstrumentHeroGap;
-            const auto pluginName = normalizedPluginName (audioProcessor);
-            const int nativeVisualizerHeight = nativeFxLayout ? nativeFxVisualizerHeightForPluginName (pluginName) : 0;
-            const int eqControlHeight = eqControlAreaHeightForPluginName (pluginName);
-
-            if (isGraphicEqPlugin())
-            {
-                defaultWidth = 1460;
-                defaultHeight = kFixedInstrumentOuterPadding
-                                + heroHeight
-                                + heroGap
-                                + (choiceCards.isEmpty() ? 0 : (kFixedInstrumentChoiceHeight + kFixedInstrumentChoiceBottomGap))
-                                + nativeVisualizerHeight
-                                + kFixedInstrumentFxVisualizerGap
-                                + eqControlHeight
-                                + kFixedInstrumentKnobRowHeight
-                                + kFixedInstrumentBottomPadding;
-                minWidth = defaultWidth;
-                minHeight = defaultHeight;
-                maxWidth = defaultWidth;
-                maxHeight = defaultHeight;
-                setResizable (false, false);
-                setResizeLimits (minWidth, minHeight, maxWidth, maxHeight);
-                setSize (defaultWidth, defaultHeight);
-                return;
+                const int voice = roundToInt (p.apvts.getRawParameterValue ("SESSIONVOICE")->load());
+                p.auditionPresetNote (voice == 1 || voice == 2 ? 30 : voice == 3 ? 42 : voice == 4 ? 61 : 60,
+                                      .8f, voice == 9 ? 1650 : 900);
             }
-
-            if (isParametricEqPlugin())
+            else p.auditionPresetNote (name.contains ("Bass") || acid ? 43 : 60, .8f, pad ? 1600 : 900);
+        };
+        panic.setTooltip ("Stop all active notes on this instrument");
+        panic.onClick = [this]{ p.panicAllNotes(); };
+        if (!vec)
+        {
+            addAndMakeVisible (preset);
+            preset.setName ("Preset");
+            preset.setScrollWheelEnabled (false);
+            preset.addItemList (p.presetNames(),1);
+            presetAttachment = std::make_unique<State::ComboBoxAttachment> (p.apvts, "PRESET", preset);
+            preset.onChange = [this]{ repaint (header); };
+        }
+        bypassAutomation.setClickingTogglesState(true);
+        bypassAutomation.setTooltip("Suspend Mutagen instrument automation and keep manual changes. Switch off to follow the lanes again.");
+        addAndMakeVisible(bypassAutomation);
+        automationAttachment=std::make_unique<State::ButtonAttachment>(p.apvts,"AUTOMATIONBYPASS",bypassAutomation);
+        if (vec)
+        {
+            buildPads();
+            library = std::make_unique<PadLibrary> (p, lf.accent, [this] (int i) { fire (i); });
+            addChildComponent (*library);
+            addAndMakeVisible (browse);
+            browse.onClick = [this]
             {
-                defaultWidth = 1420;
-                defaultHeight = kFixedInstrumentOuterPadding
-                                + heroHeight
-                                + heroGap
-                                + (choiceCards.isEmpty() ? 0 : (kFixedInstrumentChoiceHeight + kFixedInstrumentChoiceBottomGap))
-                                + nativeVisualizerHeight
-                                + kFixedInstrumentFxVisualizerGap
-                                + eqControlHeight
-                                + kFixedInstrumentKnobRowHeight
-                                + kFixedInstrumentBottomPadding;
-                minWidth = defaultWidth;
-                minHeight = defaultHeight;
-                maxWidth = defaultWidth;
-                maxHeight = defaultHeight;
-                setResizable (false, false);
-                setResizeLimits (minWidth, minHeight, maxWidth, maxHeight);
-                setSize (defaultWidth, defaultHeight);
-                return;
-            }
-
-            const int knobColumns = fixedInstrumentKnobColumns (knobCards.size());
-            const int knobRows = juce::jmax (1, (knobCards.size() + knobColumns - 1) / knobColumns);
-            const int choiceRowWidth = choiceCards.isEmpty()
-                                           ? 0
-                                           : (choiceCards.size() * kFixedInstrumentChoiceWidth)
-                                                 + ((choiceCards.size() - 1) * kFixedInstrumentChoiceGap)
-                                                 + (kFixedInstrumentOuterPadding * 2);
-            const int knobGridWidth = fixedInstrumentKnobRowWidth (knobColumns)
-                                      + (kFixedInstrumentOuterPadding * 2);
-
-            defaultWidth = juce::jmax (kFixedInstrumentWidth, juce::jmax (choiceRowWidth, knobGridWidth));
-            defaultHeight = kFixedInstrumentOuterPadding
-                            + heroHeight
-                            + heroGap
-                            + (choiceCards.isEmpty() ? 0 : (kFixedInstrumentChoiceHeight + kFixedInstrumentChoiceBottomGap))
-                            + (nativeFxLayout ? (nativeVisualizerHeight + kFixedInstrumentFxVisualizerGap) : 0)
-                            + (knobRows * kFixedInstrumentKnobRowHeight)
-                            + ((knobRows - 1) * kFixedInstrumentKnobRowGap)
-                            + kFixedInstrumentBottomPadding;
+                if (library->isVisible()) library->setVisible (false);
+                else library->open (selectedPad);
+            };
+            preset.setName ("Drum kit preset");
+            preset.setTooltip ("Live Room and Concert Percussion respond to velocity and alternate takes. Use the arrows to lock a take.");
+            preset.setScrollWheelEnabled (false);
+            auto kits = p.drumKitNames();
+            if (! p.hasLinnKit()) kits.set (kits.size() - 1, "Local / use Studio");
+            // Keep all old kit IDs stable, including the optional local kit.
+            // The first two menu rows recall a kit and the console voicing together.
+            preset.addItem ("Linn Mix", 12);
+            if (p.hasLocalMix()) preset.addItem ("Linn Mix / Local", 13);
+            else { preset.addItem ("Local / use Linn Mix", 13); preset.setItemEnabled (13, false); }
+            preset.addItem ("Live Room", 14);
+            preset.addItem ("Concert Percussion", 15);
+            preset.addSeparator();
+            preset.addItemList (kits, 1);
+            preset.setItemEnabled (1, p.hasMainKit());
+            preset.setItemEnabled (kits.size(), p.hasLinnKit());
+            addAndMakeVisible (preset);
+            preset.setSelectedId (p.currentKit()+1, dontSendNotification);
+            preset.onChange = [this]
+            {
+                p.selectKit (preset.getSelectedId()-1);
+                updateSamples();
+            };
+            auto update = [this] (float) { triggerAsyncUpdate(); };
+            kitWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECKIT"), update);
+            mixWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECCONSOLE"), update);
+            roomWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECROOM"), update);
+            concertWatch = std::make_unique<ParameterAttachment> (*p.apvts.getParameter ("VECCONCERT"), update);
         }
-        minWidth = defaultWidth;
-        minHeight = defaultHeight;
-        maxWidth = defaultWidth;
-        maxHeight = defaultHeight;
-    }
-    else if (isAcousticStringsPluginName (normalizedPluginName (audioProcessor)))
-    {
-        defaultWidth = 1380;
-        defaultHeight = 900;
-        minWidth = 1060;
-        minHeight = 760;
-        maxWidth = 2600;
-        maxHeight = 1800;
-    }
-    else if (usesDrumPadLayout())
-    {
-        if (audioProcessor.isVec1DrumPadFlavor())
-        {
-            defaultWidth = 1180;
-            defaultHeight = 820;
-            minWidth = 940;
-            minHeight = 700;
-            maxWidth = 2200;
-            maxHeight = 1600;
-        }
-        else if (backgroundImage.isValid())
-        {
-            defaultWidth = 1120;
-            defaultHeight = 460;
-            minWidth = 1120;
-            minHeight = 460;
-            maxWidth = 1120;
-            maxHeight = 460;
-        }
+        else if (drum) buildMachine();
         else
         {
-            defaultWidth = isTribute909() ? 1120 : 1180;
-            defaultHeight = isTribute909() ? 640 : 860;
-            minWidth = isTribute909() ? 940 : 960;
-            minHeight = isTribute909() ? 540 : 700;
-            maxWidth = 2400;
-            maxHeight = 1800;
+            keyboard = std::make_unique<MidiKeyboardComponent> (p.getKeyboardState(), MidiKeyboardComponent::horizontalKeyboard);
+            keyboard->setWantsKeyboardFocus (false);
+            keyboard->setKeyPressBaseOctave (4);
+            keyboard->setScrollButtonsVisible (false);
+            keyboard->setBlackNoteLengthProportion (.62f);
+            keyboard->setBlackNoteWidthProportion (.68f);
+            keyboard->setOctaveForMiddleC (3);
+            keyboard->setColour (MidiKeyboardComponent::whiteNoteColourId, Colour (0xffdbe1e7));
+            keyboard->setColour (MidiKeyboardComponent::blackNoteColourId, Colour (0xff11161d));
+            keyboard->setColour (MidiKeyboardComponent::keySeparatorLineColourId, Colour (0xff45515d));
+            keyboard->setColour (MidiKeyboardComponent::mouseOverKeyOverlayColourId, lf.accent.withAlpha (.45f));
+            keyboard->setColour (MidiKeyboardComponent::keyDownOverlayColourId, lf.accent.withAlpha (.86f));
+            addAndMakeVisible (*keyboard);
+            addAndMakeVisible (lower); addAndMakeVisible (upper);
+            lower.onClick = [this]{ octave = jmax (0,octave-1); layoutKeys(); };
+            upper.onClick = [this]{ octave = jmin (5,octave+1); layoutKeys(); };
+            octave = name.contains ("Bass") || acid ? 1 : 3;
+            if (virus) buildVirus();
+            else buildVoice();
+            buildPitch();
+            buildMatch();
         }
+        pageIndex=0;
+        showPage (0);
+        p.editorMeterActive.store (true);
+        lastFrame=Time::getMillisecondCounterHiRes();
+        frames.start(*this,[this] { updateFrame(); });
     }
 
-    if (usesStandalonePreviewKeyboard())
+    ~Surface() override
     {
-        standaloneKeyboardBaseHeight = defaultHeight;
-        maxHeight = defaultHeight + kStandaloneKeyboardExtraHeight;
+        cancelPendingUpdate();
+        frames.stop();
+        p.editorMeterActive.store (false);
+        p.editorFeed.enabled.store(false,std::memory_order_relaxed);
+        setLookAndFeel (nullptr);
     }
 
-    setResizable (! isTributeVirus() && ! usesFixedInstrumentLayout() && ! backgroundImage.isValid(), false);
-    setResizeLimits (minWidth, minHeight, maxWidth, maxHeight);
-    setSize (defaultWidth, defaultHeight);
-}
-
-void AdvancedVSTiAudioProcessorEditor::buildEditor()
-{
-    const auto choiceSpecs = buildChoiceSpecs();
-    const auto knobSpecs = buildKnobSpecs();
-    const auto drumPadSpecs = buildDrumPadSpecs();
-    outputGainKnobIndex = -1;
-
-    badgeLabel.setText (isTribute303() ? "ACID BASS LINE EMULATOR TRIBUTE"
-                                       : (isTribute909() ? "RHYTHM COMPOSER TRIBUTE"
-                                                         : (isTributeVirus() ? "ACCESS-STYLE MAIN SYNTH" : audioProcessor.getName())),
-                        juce::dontSendNotification);
-    badgeLabel.setJustificationType (juce::Justification::centredLeft);
-    badgeLabel.setFont (juce::Font ((isTribute303() || isTribute909() || isTributeVirus()) ? 11.0f : 12.0f, juce::Font::bold));
-    badgeLabel.setColour (juce::Label::textColourId, (isTribute303() || isTribute909() || isTributeVirus()) ? theme.legend : theme.accent);
-    addAndMakeVisible (badgeLabel);
-
-    titleLabel.setText (theme.title, juce::dontSendNotification);
-    titleLabel.setJustificationType (juce::Justification::centredLeft);
-    titleLabel.setFont (juce::Font (isTribute303() ? 30.0f : (isTribute909() ? 28.0f : (isTributeVirus() ? 32.0f : 28.0f)), juce::Font::bold));
-    titleLabel.setColour (juce::Label::textColourId, (isTribute303() || isTribute909()) ? theme.panelEdge : theme.text);
-    addAndMakeVisible (titleLabel);
-
-    subtitleLabel.setText (theme.subtitle, juce::dontSendNotification);
-    subtitleLabel.setJustificationType (juce::Justification::centredLeft);
-    subtitleLabel.setFont (juce::Font (13.0f, juce::Font::plain));
-    subtitleLabel.setColour (juce::Label::textColourId,
-                             isTribute303() ? theme.trim.darker (0.2f)
-                                            : ((isTribute909() || isTributeVirus()) ? theme.panelEdge.brighter (0.18f) : theme.hint));
-    addAndMakeVisible (subtitleLabel);
-
-    if (isTributeVirus())
+    Point<int> designSize() const
     {
-        badgeLabel.setVisible (false);
-        titleLabel.setVisible (false);
-        subtitleLabel.setVisible (false);
+        if (vec) return {1090,610};
+        if (drum) return {1080,630};
+        if (virus) return {1080,642};
+        return {pad ? 940 : 880, 508};
     }
 
-    for (const auto& spec : choiceSpecs)
+private:
+    void step (int direction)
     {
-        auto* card = choiceCards.add (new ChoiceCard (theme, spec));
-        for (int index = 0; index < spec.values.size(); ++index)
-            card->combo.addItem (spec.values[index], index + 1);
-        comboAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (audioProcessor.apvts, spec.paramId, card->combo));
-        if (isTributeVirus())
+        if (vec)
         {
-            const auto priorOnChange = card->combo.onChange;
-            card->combo.onChange = [this, priorOnChange, paramId = spec.paramId, title = spec.title]
-            {
-                if (priorOnChange != nullptr)
-                    priorOnChange();
-                showVirusOsdForParam (paramId, title);
-            };
+            p.stepExternalPadSample (selectedPad, direction);
+            if (library && library->isVisible()) library->filter();
+            updateSamples();
+            fire (selectedPad);
+            return;
         }
-        else if (spec.paramId == "GRAPHICEQMODE" || spec.paramId == "PARAMETRICEQMODE")
-        {
-            const auto priorOnChange = card->combo.onChange;
-            card->combo.onChange = [this, priorOnChange]
-            {
-                if (priorOnChange != nullptr)
-                    priorOnChange();
-                resized();
-                repaint();
-            };
-        }
-        addAndMakeVisible (card);
+        auto count = preset.getNumItems();
+        if (count > 1) preset.setSelectedItemIndex ((preset.getSelectedItemIndex()+direction+count)%count, sendNotificationSync);
     }
 
-    for (const auto& spec : knobSpecs)
+    Page& page (String title)
     {
-        auto* card = knobCards.add (new KnobCard (lookAndFeel, spec.title, spec.hint,
-                                                  usesDrumPadLayout() || isTributeVirus(),
-                                                  spec.toggleText));
-        const auto cardIndex = knobCards.size() - 1;
-        if (spec.paramId == "OUTPUTGAIN"
-            || (isTributeVirus() && spec.paramId == "MASTERLEVEL"))
-        {
-            card->setMeterEnabled (true);
-            outputGainKnobIndex = cardIndex;
-        }
-        if (spec.previewMidiNote >= 0)
-        {
-            card->slider.onPreviewRequested = [this, midiNote = spec.previewMidiNote]
-            {
-                audioProcessor.previewDrumPad (midiNote);
-            };
-        }
-        sliderAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, spec.paramId, card->slider));
-        if (isTributeVirus())
-        {
-            card->slider.onValueChange = [this, paramId = spec.paramId, title = spec.title, hint = spec.hint]
-            {
-                showVirusOsdForParam (paramId, title, hint);
-            };
-        }
-        else if (usesFixedInstrumentLayout())
-        {
-            card->slider.onValueChange = [this, paramId = spec.paramId, title = spec.title]
-            {
-                showFixedInstrumentOsdForParam (paramId, title);
-            };
-        }
-        if (spec.toggleParamId.isNotEmpty())
-        {
-            if (auto* toggleButton = card->getToggleButton())
-                buttonAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (audioProcessor.apvts, spec.toggleParamId, *toggleButton));
-        }
-        addAndMakeVisible (card);
+        const int index=pages.size();
+        auto* page = pages.add (new Page (p,lf));
+        auto* tab = tabs.add (new Key (title,lf.accent,Key::tab));
+        tab->onClick = [this,index]{ showPage (index); };
+        addChildComponent (*page);
+        addAndMakeVisible (*tab);
+        return *page;
     }
 
-    if (isGraphicEqPlugin())
+    void showPage (int index)
     {
-        for (int bandIndex = 0; bandIndex < 48; ++bandIndex)
+        pageIndex=index;
+        for (int i=0; i<pages.size(); ++i)
         {
-            const auto paramId = "GRAPHICEQGAIN" + juce::String (bandIndex + 1);
-            auto* band = graphicEqBandControls.add (new GraphicEqBandControl (theme));
-            band->setTooltip (buildControlTooltip ("Band " + juce::String (bandIndex + 1), "Fixed graphic EQ gain"));
-            band->slider.setTooltip (band->getTooltip());
-            const auto priorOnChange = band->slider.onValueChange;
-            band->slider.onValueChange = [this, paramId, bandIndex, priorOnChange]
-            {
-                if (priorOnChange != nullptr)
-                    priorOnChange();
-                showFixedInstrumentOsdForParam (paramId, "Band " + juce::String (bandIndex + 1));
-            };
-            sliderAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts,
-                                                                                                                  paramId,
-                                                                                                                  band->slider));
-            addAndMakeVisible (band);
+            pages[i]->setVisible (i==index);
+            tabs[i]->setToggleState (i==index,dontSendNotification);
+            if (drum) tabs[i]->setVisible (false);
         }
+        if (virus) hold.setVisible (index==6);
+        bool active=false;
+        if(isPositiveAndBelow(index,pages.size()))
+            for(auto* group:pages[index]->groups)active|=group->display!=nullptr;
+        p.editorFeed.enabled.store(active,std::memory_order_relaxed);
+        auto& fifo=p.editorFeed.fifo;
+        fifo.finishedRead(fifo.getNumReady());
+        resized();
+        repaint();
     }
 
-    if (isParametricEqPlugin())
+    void filter (Group& g)
     {
-        for (int bandIndex = 0; bandIndex < 7; ++bandIndex)
-        {
-            const auto suffix = juce::String (bandIndex + 1);
-            auto* band = parametricEqBandControls.add (new ParametricEqBandControl (theme, bandIndex + 1));
-            band->setTooltip (buildControlTooltip ("Band " + suffix, "Frequency, gain, and Q for this bell band"));
-            band->freqSlider.setTooltip (buildControlTooltip ("Band " + suffix + " Freq", "Centre frequency"));
-            band->gainSlider.setTooltip (buildControlTooltip ("Band " + suffix + " Gain", "Boost / cut amount"));
-            band->qSlider.setTooltip (buildControlTooltip ("Band " + suffix + " Q", "Bandwidth / resonance"));
-            const auto priorFreqOnChange = band->freqSlider.onValueChange;
-            const auto priorGainOnChange = band->gainSlider.onValueChange;
-            const auto priorQOnChange = band->qSlider.onValueChange;
-            band->freqSlider.onValueChange = [this, suffix, priorFreqOnChange]
-            {
-                if (priorFreqOnChange != nullptr)
-                    priorFreqOnChange();
-                showFixedInstrumentOsdForParam ("PARAMEQFREQ" + suffix, "Band " + suffix + " Freq");
-            };
-            band->gainSlider.onValueChange = [this, suffix, priorGainOnChange]
-            {
-                if (priorGainOnChange != nullptr)
-                    priorGainOnChange();
-                showFixedInstrumentOsdForParam ("PARAMEQGAIN" + suffix, "Band " + suffix + " Gain");
-            };
-            band->qSlider.onValueChange = [this, suffix, priorQOnChange]
-            {
-                if (priorQOnChange != nullptr)
-                    priorQOnChange();
-                showFixedInstrumentOsdForParam ("PARAMEQQ" + suffix, "Band " + suffix + " Q");
-            };
-            sliderAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts,
-                                                                                                                  "PARAMEQFREQ" + suffix,
-                                                                                                                  band->freqSlider));
-            sliderAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts,
-                                                                                                                  "PARAMEQGAIN" + suffix,
-                                                                                                                  band->gainSlider));
-            sliderAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts,
-                                                                                                                  "PARAMEQQ" + suffix,
-                                                                                                                  band->qSlider));
-            addAndMakeVisible (band);
-        }
+        g.add ("FILTERTYPE","Mode",1.25f);
+        g.add ("FILTERSLOPE","Slope",1);
+        g.add ("FILTERBYPASS","Bypass",1);
     }
 
-    if (usesDrumPadLayout() && ! isTribute909())
+    void envelope (Page& pg, String family, String label)
     {
-        int padIndex = 0;
-        for (const auto& spec : drumPadSpecs)
+        auto& g=pg.group (label);
+        g.add (family+"ATTACK","Attack"); g.add (family+"DECAY","Decay");
+        g.add (family+"SUSTAIN","Sustain"); g.add (family+"RELEASE","Release");
+        g.graph (family);
+    }
+
+
+    void showFingerprints (TextButton& target)
+    {
+        using namespace mutagen::tone;
+        PopupMenu menu, saved;
+        std::vector<Profile> options;
+        auto files = libraryFolder().findChildFiles (File::findFiles, false, "*.json");
+        files.sort();
+        for (int i = 0; i < jmin (128, files.size()); ++i)
         {
-            auto* pad = drumPads.add (new DrumPad (lookAndFeel, spec.title, spec.note));
-            pad->onPreviewRequested = [this, midiNote = spec.midiNote]
-            {
-                audioProcessor.previewDrumPad (midiNote);
-            };
-            pad->slider.onPreviewRequested = pad->onPreviewRequested;
-            pad->sustainSlider.onPreviewRequested = pad->onPreviewRequested;
-            pad->releaseSlider.onPreviewRequested = pad->onPreviewRequested;
-            if (audioProcessor.isVec1DrumPadFlavor())
-            {
-                pad->setStepperVisible (true);
-                pad->setEnvelopeControlsVisible (true);
-                pad->onStepLeftRequested = [this, padIndex, midiNote = spec.midiNote]
+            Profile f;
+            var data;
+            if (readProfile (files[i], f, data).failed()) continue;
+            options.push_back (f);
+            saved.addItem (int (options.size()), String (f.name));
+        }
+        if (saved.getNumItems() > 0) menu.addSubMenu ("My tones", saved);
+        StringArray families;
+        for (const auto& f : references()) families.addIfNotAlreadyThere (f.instrument);
+        families.sortNatural();
+        for (const auto& family : families)
+        {
+            PopupMenu tones;
+            for (const auto& f : references())
+                if (family == f.instrument)
                 {
-                    audioProcessor.stepExternalPadSample (padIndex, -1);
-                    audioProcessor.previewDrumPad (midiNote);
-                    syncExternalPadDisplays();
-                };
-                pad->onStepRightRequested = [this, padIndex, midiNote = spec.midiNote]
-                {
-                    audioProcessor.stepExternalPadSample (padIndex, 1);
-                    audioProcessor.previewDrumPad (midiNote);
-                    syncExternalPadDisplays();
-                };
-            }
-            else
-            {
-                pad->setEnvelopeControlsVisible (false);
-            }
-
-            sliderAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, spec.levelParamId, pad->slider));
-            if (spec.sustainParamId.isNotEmpty())
-                sliderAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, spec.sustainParamId, pad->sustainSlider));
-            if (spec.releaseParamId.isNotEmpty())
-                sliderAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, spec.releaseParamId, pad->releaseSlider));
-            addAndMakeVisible (pad);
-            ++padIndex;
-        }
-
-        if (audioProcessor.isVec1DrumPadFlavor())
-            syncExternalPadDisplays();
-    }
-
-    if (isTributeVirus())
-        buildVirusPanelButtons();
-
-    if (isTributeVirus())
-    {
-        if (virusKeyboardToggle == nullptr)
-        {
-            virusKeyboardToggle = std::make_unique<LedToggleButton> (theme, "KB", true);
-            virusKeyboardToggle->setScale (0.82f);
-            virusKeyboardToggle->setTooltip ("Show or hide the preview keyboard");
-            virusKeyboardToggle->onClick = [this]
-            {
-                if (virusKeyboardToggle != nullptr)
-                {
-                    virusKeyboardVisible = virusKeyboardToggle->getToggleState();
-                    if (virusKeyboard != nullptr)
-                        virusKeyboard->setVisible (virusKeyboardVisible);
-                    setResizeLimits (kVirusTemplateWidth,
-                                     kVirusTemplateHeight + (virusKeyboardVisible ? kVirusKeyboardExtraHeight : 0),
-                                     kVirusTemplateWidth,
-                                     kVirusTemplateHeight + (virusKeyboardVisible ? kVirusKeyboardExtraHeight : 0));
-                    setSize (kVirusTemplateWidth, kVirusTemplateHeight + (virusKeyboardVisible ? kVirusKeyboardExtraHeight : 0));
-                    resized();
-                    repaint();
+                    options.push_back (f);
+                    tones.addItem (int (options.size()), String (f.name));
                 }
-            };
-            addAndMakeVisible (*virusKeyboardToggle);
+            menu.addSubMenu (family.startsWith ("AI ") ? family.substring (3) : family, tones);
         }
-
-        if (virusKeyboard == nullptr)
-        {
-            virusKeyboard = std::make_unique<juce::MidiKeyboardComponent> (audioProcessor.getKeyboardState(),
-                                                                           juce::MidiKeyboardComponent::horizontalKeyboard);
-            virusKeyboard->setKeyWidth (18.0f);
-            virusKeyboard->setAvailableRange (24, 96);
-            virusKeyboard->setWantsKeyboardFocus (false);
-            virusKeyboard->setScrollButtonsVisible (false);
-            virusKeyboard->setColour (juce::MidiKeyboardComponent::whiteNoteColourId, juce::Colour::fromRGB (232, 236, 242));
-            virusKeyboard->setColour (juce::MidiKeyboardComponent::blackNoteColourId, juce::Colour::fromRGB (34, 38, 44));
-            virusKeyboard->setColour (juce::MidiKeyboardComponent::keySeparatorLineColourId, juce::Colour::fromRGB (92, 102, 118));
-            virusKeyboard->setColour (juce::MidiKeyboardComponent::mouseOverKeyOverlayColourId, theme.accent.withAlpha (0.22f));
-            virusKeyboard->setColour (juce::MidiKeyboardComponent::keyDownOverlayColourId, theme.accent.withAlpha (0.52f));
-            addAndMakeVisible (*virusKeyboard);
-        }
-
-        virusKeyboardToggle->setToggleState (virusKeyboardVisible, juce::dontSendNotification);
-        virusKeyboardToggle->setVisible (true);
-        virusKeyboard->setVisible (virusKeyboardVisible);
-    }
-
-    if (usesStandalonePreviewKeyboard())
-    {
-        if (standaloneKeyboardToggle == nullptr)
-        {
-            standaloneKeyboardToggle = std::make_unique<LedToggleButton> (theme, "KB", true);
-            standaloneKeyboardToggle->setScale (0.82f);
-            standaloneKeyboardToggle->setTooltip ("Show or hide the preview keyboard");
-            standaloneKeyboardToggle->onClick = [this]
+        menu.addSeparator();
+        menu.addItem (int (options.size()) + 1, "Reset Match controls");
+        menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&target)
+                                .withDeletionCheck (*this),
+            [safe = Component::SafePointer<Surface> (this), items = std::move (options)] (int id)
             {
-                if (standaloneKeyboardToggle == nullptr)
-                    return;
+                if (safe == nullptr || id <= 0) return;
+                mutagen::tone::setFingerprint (safe->p.apvts,
+                    id <= int (items.size()) ? &items[size_t (id-1)] : nullptr);
+            });
+    }
 
-                standaloneKeyboardVisible = standaloneKeyboardToggle->getToggleState();
-                if (standaloneKeyboard != nullptr)
-                    standaloneKeyboard->setVisible (standaloneKeyboardVisible);
-
-                const auto collapsedHeight = standaloneKeyboardBaseHeight > 0 ? standaloneKeyboardBaseHeight : getHeight();
-                const auto expandedHeight = collapsedHeight + kStandaloneKeyboardExtraHeight;
-                setResizeLimits (getWidth(), collapsedHeight, getWidth(), expandedHeight);
-                setSize (getWidth(), standaloneKeyboardVisible ? expandedHeight : collapsedHeight);
-                resized();
-                repaint();
-            };
-            addAndMakeVisible (*standaloneKeyboardToggle);
-        }
-
-        if (standaloneKeyboard == nullptr)
+    void buildMatch()
+    {
+        const auto row = [&] (Page& pg, const char* title, size_t first, size_t end)
         {
-            standaloneKeyboard = std::make_unique<juce::MidiKeyboardComponent> (audioProcessor.getKeyboardState(),
-                                                                                juce::MidiKeyboardComponent::horizontalKeyboard);
-            standaloneKeyboard->setKeyWidth (18.0f);
-            standaloneKeyboard->setAvailableRange (24, 96);
-            standaloneKeyboard->setWantsKeyboardFocus (false);
-            standaloneKeyboard->setScrollButtonsVisible (false);
-            standaloneKeyboard->setColour (juce::MidiKeyboardComponent::whiteNoteColourId, juce::Colour::fromRGB (236, 239, 244));
-            standaloneKeyboard->setColour (juce::MidiKeyboardComponent::blackNoteColourId, juce::Colour::fromRGB (38, 42, 48));
-            standaloneKeyboard->setColour (juce::MidiKeyboardComponent::keySeparatorLineColourId, theme.panelEdge.brighter (0.12f));
-            standaloneKeyboard->setColour (juce::MidiKeyboardComponent::mouseOverKeyOverlayColourId, theme.accent.withAlpha (0.24f));
-            standaloneKeyboard->setColour (juce::MidiKeyboardComponent::keyDownOverlayColourId, theme.accent.withAlpha (0.52f));
-            addAndMakeVisible (*standaloneKeyboard);
-        }
-
-        standaloneKeyboardToggle->setToggleState (standaloneKeyboardVisible, juce::dontSendNotification);
-        standaloneKeyboardToggle->setVisible (true);
-        standaloneKeyboard->setVisible (standaloneKeyboardVisible);
-    }
-}
-
-bool AdvancedVSTiAudioProcessorEditor::isTribute303() const noexcept
-{
-    return theme.tribute303;
-}
-
-bool AdvancedVSTiAudioProcessorEditor::isTribute909() const noexcept
-{
-    return theme.tribute909;
-}
-
-bool AdvancedVSTiAudioProcessorEditor::isTributeVirus() const noexcept
-{
-    return theme.tributeVirus;
-}
-
-bool AdvancedVSTiAudioProcessorEditor::isGraphicEqPlugin() const noexcept
-{
-    return isGraphicEqPluginName (normalizedPluginName (audioProcessor));
-}
-
-bool AdvancedVSTiAudioProcessorEditor::isParametricEqPlugin() const noexcept
-{
-    return isParametricEqPluginName (normalizedPluginName (audioProcessor));
-}
-
-bool AdvancedVSTiAudioProcessorEditor::isEqPlugin() const noexcept
-{
-    return isEqPluginName (normalizedPluginName (audioProcessor));
-}
-
-bool AdvancedVSTiAudioProcessorEditor::usesDrumPadLayout() const noexcept
-{
-    const auto name = normalizedPluginName (audioProcessor);
-    return audioProcessor.isVec1DrumPadFlavor() || name.contains ("drum") || name.contains ("808");
-}
-
-bool AdvancedVSTiAudioProcessorEditor::usesFixedInstrumentLayout() const noexcept
-{
-    return ! isTribute303() && ! isTributeVirus() && ! audioProcessor.isVec1DrumPadFlavor();
-}
-
-bool AdvancedVSTiAudioProcessorEditor::usesStandalonePreviewKeyboard() const noexcept
-{
-    return juce::JUCEApplicationBase::isStandaloneApp()
-           && usesFixedInstrumentLayout()
-           && ! isTribute909()
-           && ! audioProcessor.isNativeFxFlavor();
-}
-
-void AdvancedVSTiAudioProcessorEditor::updateEqAnalyzerHistory()
-{
-    if (! isEqPlugin())
-        return;
-
-    const auto binCount = AdvancedVSTiAudioProcessor::eqAnalyzerBinCount();
-    const auto sampleRate = audioProcessor.getSampleRate() > 10.0 ? audioProcessor.getSampleRate() : 44100.0;
-    const auto nyquist = sampleRate * 0.5;
-
-    for (int row = 0; row < eqHistoryRows; ++row)
-    {
-        const auto frequencyNorm = static_cast<float> (row) / static_cast<float> (juce::jmax (1, eqHistoryRows - 1));
-        const auto frequency = std::exp (std::log (40.0f) + frequencyNorm * (std::log (16000.0f) - std::log (40.0f)));
-        const auto mappedBin = juce::jlimit (0,
-                                             binCount - 1,
-                                             juce::roundToInt ((frequency / nyquist) * static_cast<double> (binCount - 1)));
-        eqInputHistory[static_cast<size_t> (eqHistoryWriteIndex)][static_cast<size_t> (row)]
-            = normalizedRange (audioProcessor.getEqAnalyzerMagnitudeDb (false, mappedBin), -100.0f, 6.0f);
-        eqOutputHistory[static_cast<size_t> (eqHistoryWriteIndex)][static_cast<size_t> (row)]
-            = normalizedRange (audioProcessor.getEqAnalyzerMagnitudeDb (true, mappedBin), -100.0f, 6.0f);
-    }
-
-    eqHistoryWriteIndex = (eqHistoryWriteIndex + 1) % eqHistoryColumns;
-    eqHistoryPrimed = eqHistoryPrimed || eqHistoryWriteIndex == 0;
-}
-
-void AdvancedVSTiAudioProcessorEditor::timerCallback()
-{
-    const auto nowMs = juce::Time::getMillisecondCounterHiRes();
-
-    if (isEqPlugin())
-        updateEqAnalyzerHistory();
-
-    if (audioProcessor.isNativeFxFlavor() && ! nativeFxVisualizerBounds.isEmpty())
-        repaint (nativeFxVisualizerBounds.expanded (2));
-
-    if (juce::isPositiveAndBelow (outputGainKnobIndex, knobCards.size()))
-        knobCards[outputGainKnobIndex]->setMeterLevel (audioProcessor.getOutputMeterLevel());
-
-    if (usesFixedInstrumentLayout()
-        && fixedInstrumentOsdUntilMs > 0.0
-        && nowMs > fixedInstrumentOsdUntilMs)
-    {
-        fixedInstrumentOsdUntilMs = 0.0;
-        fixedInstrumentOsdTitle.clear();
-        fixedInstrumentOsdValue.clear();
-        repaint();
-    }
-
-    if (isTributeVirus())
-    {
-        syncVirusPanelButtons();
-        if (! virusOsdPinned
-            && virusOsdUntilMs > 0.0
-            && nowMs > virusOsdUntilMs)
+            pg.row (1);
+            auto& group = pg.group (title);
+            if (first == 0 || first == 16)
+            {
+                group.action = std::make_unique<TextButton> ("Load fingerprint");
+                auto& button = *group.action;
+                button.setName ("Load fingerprint");
+                button.setTooltip ("Apply a reference or a saved tone to the Match controls. The current preset and its effects are kept.");
+                button.onClick = [this, target = &button] { showFingerprints (*target); };
+                group.addAndMakeVisible (button);
+            }
+            for (auto i = first; i < end; ++i)
+            {
+                const auto& control = mutagen::tone::controls[i];
+                group.add (control.id, control.caption);
+            }
+        };
+        auto& match = page ("Match");
+        row (match, "Tone blend and lower harmonics", 0, 8);
+        row (match, "Upper harmonics", 8, 16);
+        auto& response = page ("Response");
+        row (response, "Match dynamics and response", 16, mutagen::tone::modeStart);
+        row (response, "Additional resonances  /  ratios follow the note frequency",
+             mutagen::tone::modeStart, mutagen::tone::numControls);
+        auto& eq = page ("Harmonics");
+        for (size_t start : { 0u, 8u })
         {
-            virusOsdUntilMs = 0.0;
-            virusOsdTitle.clear();
-            virusOsdValue.clear();
-            virusOsdDetail.clear();
-            repaint();
+            eq.row (1);
+            auto& group = eq.group (start ? "Upper partials and EQ response" : "Pitch-tracking EQ  /  gain in dB");
+            for (auto i = start; i < start + 8; ++i)
+            {
+                const auto& item = mutagen::harmonic::controls[i];
+                group.add (item.id, item.caption);
+            }
         }
     }
 
-    if (audioProcessor.isVec1DrumPadFlavor())
-        syncExternalPadDisplays();
-}
-
-void AdvancedVSTiAudioProcessorEditor::syncExternalPadDisplays()
-{
-    if (! audioProcessor.isVec1DrumPadFlavor())
-        return;
-
-    const auto padCount = juce::jmin (drumPads.size(), audioProcessor.externalPadCount());
-    for (int index = 0; index < padCount; ++index)
+    void buildPitch()
     {
-        const auto state = audioProcessor.getExternalPadState (index);
-        drumPads[index]->setSampleInfo (state.preset, state.sample);
-        drumPads[index]->setStepperEnabled (state.canStepLeft, state.canStepRight);
-    }
-}
-
-void AdvancedVSTiAudioProcessorEditor::showFixedInstrumentOsdForParam (const juce::String& paramId,
-                                                                       const juce::String& titleOverride,
-                                                                       double lifetimeMs)
-{
-    if (! usesFixedInstrumentLayout())
-        return;
-
-    if (auto* parameter = dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId)))
-    {
-        fixedInstrumentOsdTitle = titleOverride.isNotEmpty() ? titleOverride : parameter->getName (36);
-        fixedInstrumentOsdValue = parameterValueText (audioProcessor.apvts, paramId);
-        fixedInstrumentOsdUntilMs = juce::Time::getMillisecondCounterHiRes() + lifetimeMs;
-        repaint();
-    }
-}
-
-void AdvancedVSTiAudioProcessorEditor::showVirusOsdMessage (const juce::String& title,
-                                                            const juce::String& value,
-                                                            const juce::String& detail,
-                                                            bool pinned,
-                                                            double lifetimeMs)
-{
-    if (! isTributeVirus())
-        return;
-
-    virusOsdTitle = title;
-    virusOsdValue = value;
-    virusOsdDetail = detail;
-    virusOsdPinned = pinned;
-    virusOsdUntilMs = juce::Time::getMillisecondCounterHiRes() + lifetimeMs;
-    repaint();
-}
-
-void AdvancedVSTiAudioProcessorEditor::showVirusOsdForParam (const juce::String& paramId,
-                                                             const juce::String& titleOverride,
-                                                             const juce::String& detail,
-                                                             bool pinned,
-                                                             double lifetimeMs)
-{
-    if (! isTributeVirus())
-        return;
-
-    if (paramId == "PRESET")
-    {
-        virusActivePresetMenu = true;
-        virusPresetNavigationGuardUntilMs = juce::Time::getMillisecondCounterHiRes() + 350.0;
-        refreshVirusValueKnobBindings();
-        refreshVirusPresetOsd();
-        return;
-    }
-
-    if (virusActivePresetMenu && juce::Time::getMillisecondCounterHiRes() < virusPresetNavigationGuardUntilMs)
-    {
-        refreshVirusPresetOsd();
-        return;
-    }
-
-    if (auto* parameter = dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId)))
-    {
-        juce::String valueText;
-        if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (parameter))
+        auto& pg = page ("Pitch");
+        pg.row (1);
+        auto& glide = pg.group ("Portamento");
+        glide.add ("GLIDEMODE", "Glide mode", 1.25f);
+        glide.add ("PORTAMENTO", "Time");
+        glide.add ("MONOENABLE", "Mono");
+        if (p.apvts.getParameter ("STACKVOICES") != nullptr)
         {
-            const auto choiceIndex = juce::jlimit (0, choice->choices.size() - 1, choice->getIndex());
-            valueText = choice->choices[choiceIndex];
+            auto& stack = pg.group ("Unison and tone", 1);
+            stack.add ("STACKVOICES", "Voice stack", 1.18f);
+            stack.add ("DETUNE", "Detune");
+            stack.add ("STACKPHASE", "Phase spread");
+            stack.add ("OSCTONE", "Brightness");
         }
-        else if (auto* toggle = dynamic_cast<juce::AudioParameterBool*> (parameter))
+        pg.row (1);
+        auto& vibrato = pg.group ("Vibrato");
+        vibrato.add ("VIBRATE", "Rate");
+        vibrato.add ("VIBDEPTH", "Depth");
+        vibrato.add ("VIBDELAY", "Delay");
+        vibrato.add ("VIBFADE", "Fade in");
+        pg.row (1);
+        auto& expression = pg.group ("Pitch and performance");
+        expression.add ("PITCHOFFSET", "Pitch offset");
+        expression.add ("BENDRANGE", "Bend range");
+        expression.add ("WHEELDEPTH", "Wheel depth");
+    }
+
+    void buildVoice()
+    {
+        auto& tone=page ("Instrument");
+        const bool acoustic = !name.contains ("Synth") && !acid;
+        const bool strings = name == "String Synth";
+        tone.row (68);
+        const bool secondMenu = name == "Sampler" || p.apvts.getParameter ("RECVOICE") != nullptr;
+        auto& source=tone.group ("", secondMenu ? 6 : 4);
+        if (acoustic) source.add ("SAMPLEBANK","Source");
+        else source.add ("OSCTYPE","Oscillator");
+       #if defined(MUTAGEN_RECORDED_VOICES)
+        source.add ("RECVOICE","Recorded voice",1.33f);
+       #endif
+        if (name == "Sampler") source.add ("SESSIONVOICE","Session",1.12f);
+        if (pad || strings) source.add ("OSC2TYPE","Oscillator 2");
+        filter (tone.group ("",6));
+
+        tone.row (144);
+        auto& sound=tone.group (pad ? "Tone" : "Performance");
+        if (pad)
         {
-            valueText = toggle->get() ? "ON" : "OFF";
+            sound.add ("CUTOFF","Cutoff");sound.add ("RESONANCE","Resonance");sound.add ("FILTERENVAMOUNT","Bloom");
+            sound.add ("DETUNE","Detune");sound.add ("AMPATTACK","Attack");sound.add ("AMPRELEASE","Release");sound.add ("PADGAIN","Output");
+        }
+        else if (strings)
+        {
+            sound.add ("POLYPHONY","Polyphony");sound.add ("UNISON","Unison");sound.add ("DETUNE","Detune");
+            sound.add ("CUTOFF","Cutoff");sound.add ("RESONANCE","Resonance");sound.add ("FILTERENVAMOUNT","Env amount");
         }
         else
         {
-            valueText = parameter->getCurrentValueAsText();
-            if (valueText.isEmpty())
-                valueText = parameter->getText (parameter->getValue(), 24);
+            for (const auto& spec : macros()) sound.add (spec.id,spec.title);
+           #if defined(MUTAGEN_RECORDED_VOICES)
+            sound.add ("RECMIX","Rec mix");
+           #endif
         }
 
-        const auto title = titleOverride.isNotEmpty() ? titleOverride : parameter->getName (36);
-        showVirusOsdMessage (title, valueText, detail, pinned, lifetimeMs);
-    }
-}
+        auto& shape=page ("Envelopes");
+        shape.row (1); envelope (shape,"AMP","Amplitude");
+        shape.row (1); envelope (shape,"FILT","Filter");
+        shape.row (1);
+        auto& contour = shape.group ("Contour");
+        contour.add ("LOGENV", "Log ADSR");
+        contour.add ("ENVCURVE", "Curve");
+        contour.add ("FILTERENVAMOUNT", "Env amount");
+        contour.add ("OSCGATE", "Note gate");
 
-void AdvancedVSTiAudioProcessorEditor::bindVirusKnobToParam (int knobIndex,
-                                                             const juce::String& paramId,
-                                                             const juce::String& title,
-                                                             const juce::String& hint,
-                                                             std::function<void()> onValueChange)
-{
-    if (! isTributeVirus() || ! juce::isPositiveAndBelow (knobIndex, knobCards.size())
-        || ! juce::isPositiveAndBelow (knobIndex, static_cast<int> (sliderAttachments.size())))
-        return;
+        auto& fx=page ("Effects");
+        fx.row (1);
+        auto& insert=fx.group ("Insert");
+        insert.add ("FXTYPE","Effect",1.6f); insert.add ("FXMIX","Mix"); insert.add ("FXINTENSITY","Depth");
+        fx.row (1);
+        auto& echo=fx.group ("Delay",3);
+        echo.add ("DELAYSEND","Send");echo.add ("DELAYTIME","Time");echo.add ("DELAYFEEDBACK","Feedback");
+        fx.group ("Reverb").add ("REVERBMIX","Mix");
+        fx.row(1);
+        fx.group("").addDisplay();
 
-    if (auto* parameter = dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId)))
-        knobCards[knobIndex]->slider.setValue (parameter->convertFrom0to1 (parameter->getValue()), juce::dontSendNotification);
-
-    sliderAttachments[static_cast<size_t> (knobIndex)] =
-        std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts,
-                                                                                 paramId,
-                                                                                 knobCards[knobIndex]->slider);
-    knobCards[knobIndex]->slider.setTooltip (buildControlTooltip (title, hint));
-    knobCards[knobIndex]->slider.onValueChange = [this,
-                                                  paramId,
-                                                  title,
-                                                  hint,
-                                                  onValueChange = std::move (onValueChange)]() mutable
-    {
-        if (onValueChange != nullptr)
-            onValueChange();
-        else
-            showVirusOsdForParam (paramId, title, hint);
-    };
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusMatrixMenuOsd()
-{
-    if (! isTributeVirus())
-        return;
-
-    const auto slotIndex = juce::jlimit (0, 5, virusActiveMatrixMenu >= 0 ? virusActiveMatrixMenu : virusMatrixSlotIndex);
-    const auto targetIndex = juce::jlimit (0, 2, virusMatrixTargetIndex);
-
-    const auto value = "SRC "
-                       + parameterValueText (audioProcessor.apvts, virusMatrixSourceParamId (slotIndex))
-                       + "   AMT "
-                       + parameterValueText (audioProcessor.apvts, virusMatrixAmountParamId (slotIndex, targetIndex))
-                       + "   DEST "
-                       + parameterValueText (audioProcessor.apvts, virusMatrixDestinationParamId (slotIndex, targetIndex));
-
-    showVirusOsdMessage ("MATRIX SLOT " + juce::String (slotIndex + 1),
-                         value,
-                         "V1 SOURCE   V2 AMOUNT   V3 DEST   DESTINATION selects row "
-                             + juce::String (targetIndex + 1),
-                         true,
-                         60000.0);
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusLfoMenuOsd()
-{
-    if (! isTributeVirus())
-        return;
-
-    const auto lfoIndex = juce::jlimit (0, 2, virusActiveLfoMenu >= 0 ? virusActiveLfoMenu : virusModulatorIndex);
-
-    juce::String amountText = "0";
-    juce::String rateText = "0";
-    auto destinationText = parameterValueText (audioProcessor.apvts, virusLfoDestinationParamId (lfoIndex));
-    bool envMode = false;
-    if (auto* amountParam = dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (virusLfoAmountParamId (lfoIndex))))
-    {
-        amountText = amountParam->getCurrentValueAsText();
-        if (amountText.isEmpty())
-            amountText = amountParam->getText (amountParam->getValue(), 24);
-    }
-    if (auto* rateParam = dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (virusLfoRateParamId (lfoIndex))))
-    {
-        rateText = rateParam->getCurrentValueAsText();
-        if (rateText.isEmpty())
-            rateText = rateParam->getText (rateParam->getValue(), 24);
-    }
-    if (auto* envModeParam = dynamic_cast<juce::AudioParameterBool*> (audioProcessor.apvts.getParameter (virusLfoEnvModeParamId (lfoIndex))))
-        envMode = envModeParam->get();
-    if (destinationText.equalsIgnoreCase ("ASSIGN"))
-        destinationText = parameterValueText (audioProcessor.apvts, virusLfoAssignDestinationParamId (lfoIndex));
-
-    const auto value = juce::String ("AMT ")
-                       + amountText
-                       + "   RATE "
-                       + rateText
-                       + "   DEST "
-                       + destinationText;
-    const auto detail = juce::String ("V1 AMOUNT   V2 RATE   V3 DESTINATION   ENV ")
-                        + (envMode ? "NOTE" : "FREE");
-
-    showVirusOsdMessage ("LFO " + juce::String (lfoIndex + 1), value, detail, true, 60000.0);
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusOscMenuOsd()
-{
-    if (! isTributeVirus())
-        return;
-
-    const auto oscIndex = juce::jlimit (0, 2, virusActiveOscMenu >= 0 ? virusActiveOscMenu : virusOscillatorIndex);
-
-    auto oscWaveParamId = [oscIndex] () -> juce::String
-    {
-        switch (oscIndex)
+        auto& movement=page ("Motion");
+        movement.row (1);
+        auto& lfo=movement.group ("Pitch modulation");
+        lfo.add ("LFO1SHAPE","Shape",1.4f); lfo.add ("LFO1RATE","Rate");lfo.add ("LFO1PITCH","Depth");
+        auto& lfo2=movement.group ("Filter modulation");
+        lfo2.add ("LFO2SHAPE","Shape",1.4f);lfo2.add ("LFO2RATE","Rate");lfo2.add ("LFO2FILTER","Depth");
+        movement.row (1);
+        auto& section=movement.group (pad ? "Pad colour" : "Filter");
+        if (pad)
         {
-            case 1: return "OSC2TYPE";
-            case 2: return "OSC3TYPE";
-            default: return "OSCTYPE";
-        }
-    }();
-
-    auto oscShapeParamId = [oscIndex] () -> juce::String
-    {
-        switch (oscIndex)
-        {
-            case 1: return "OSC2PW";
-            case 2: return "OSC3PW";
-            default: return "OSC1PW";
-        }
-    }();
-
-    auto oscSemiParamId = [oscIndex] () -> juce::String
-    {
-        switch (oscIndex)
-        {
-            case 1: return "OSC2SEMITONE";
-            case 2: return "OSC3SEMITONE";
-            default: return "OSC1SEMITONE";
-        }
-    }();
-
-    const auto value = "WAVE "
-                       + parameterValueText (audioProcessor.apvts, oscWaveParamId)
-                       + "   SHAPE "
-                       + parameterValueText (audioProcessor.apvts, oscShapeParamId)
-                       + "   SEMI "
-                       + parameterValueText (audioProcessor.apvts, oscSemiParamId);
-
-    showVirusOsdMessage ("OSC " + juce::String (oscIndex + 1),
-                         value,
-                         "V1 WAVE   V2 SHAPE / PW   V3 SEMITONE",
-                         true,
-                         60000.0);
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusFilterMenuOsd()
-{
-    if (! isTributeVirus())
-        return;
-
-    const auto pageIndex = juce::jlimit (0, 2, virusActiveFilterMenu >= 0 ? virusActiveFilterMenu : virusFilterEditIndex);
-
-    if (pageIndex < 2)
-    {
-        const auto typeParamId = pageIndex == 0 ? "FILTERTYPE" : "FILTER2TYPE";
-        const auto slopeParamId = pageIndex == 0 ? "FILTERSLOPE" : "FILTER2SLOPE";
-        const auto enableParamId = pageIndex == 0 ? "FILTER1ENABLE" : "FILTER2ENABLE";
-        const auto value = "TYPE "
-                           + parameterValueText (audioProcessor.apvts, typeParamId)
-                           + "   SLOPE "
-                           + parameterValueText (audioProcessor.apvts, slopeParamId)
-                           + "   ENABLE "
-                           + parameterValueText (audioProcessor.apvts, enableParamId);
-
-        showVirusOsdMessage ("FILTER " + juce::String (pageIndex + 1),
-                             value,
-                             "V1 TYPE   V2 SLOPE   V3 ENABLE",
-                             true,
-                             60000.0);
-        return;
-    }
-
-    const auto value = "BAL "
-                       + parameterValueText (audioProcessor.apvts, "FILTERBALANCE")
-                       + "   ENV "
-                       + parameterValueText (audioProcessor.apvts, "FILTERENVAMOUNT")
-                       + "   CUT2 "
-                       + parameterValueText (audioProcessor.apvts, "CUTOFF2");
-
-    showVirusOsdMessage ("FILTER COMMON",
-                         value,
-                         "V1 BALANCE   V2 ENV AMT   V3 CUTOFF 2",
-                         true,
-                         60000.0);
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusFxMenuOsd (bool lowerSection)
-{
-    if (! isTributeVirus())
-        return;
-
-    if (lowerSection)
-    {
-        const auto fxType = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter ("FXTYPE"));
-        const auto fxIndex = fxType != nullptr ? juce::jlimit (0, fxType->choices.size() - 1, fxType->getIndex()) : 0;
-        const auto algorithmLabel = virusLowerFxAlgorithmLabel (fxIndex);
-
-        if (fxIndex == 1)
-        {
-            const auto value = "MIX "
-                               + parameterValueText (audioProcessor.apvts, "FXMIX")
-                               + "   DRIVE "
-                               + parameterValueText (audioProcessor.apvts, "FXINTENSITY")
-                               + "   TONE "
-                               + parameterValueText (audioProcessor.apvts, "FXCOLOUR");
-            showVirusOsdMessage (algorithmLabel, value, "V1 MIX   V2 DRIVE   V3 TONE", true, 60000.0);
-            return;
-        }
-
-        if (fxIndex == 2)
-        {
-            const auto value = "MIX "
-                               + parameterValueText (audioProcessor.apvts, "FXMIX")
-                               + "   COLOR "
-                               + parameterValueText (audioProcessor.apvts, "FXCOLOUR")
-                               + "   BIAS "
-                               + parameterValueText (audioProcessor.apvts, "FXSPREAD");
-            showVirusOsdMessage (algorithmLabel, value, "V1 MIX   V2 COLOR   V3 BIAS", true, 60000.0);
-            return;
-        }
-
-        if (fxIndex == 3)
-        {
-            const auto value = "MIX "
-                               + parameterValueText (audioProcessor.apvts, "FXMIX")
-                               + "   RATE "
-                               + parameterValueText (audioProcessor.apvts, "FXRATE")
-                               + "   DEPTH "
-                               + parameterValueText (audioProcessor.apvts, "FXINTENSITY");
-            showVirusOsdMessage (algorithmLabel, value, "V1 MIX   V2 RATE   V3 DEPTH", true, 60000.0);
-            return;
-        }
-
-        if (fxIndex == 4)
-        {
-            const auto value = "MIX "
-                               + parameterValueText (audioProcessor.apvts, "FXMIX")
-                               + "   RATE "
-                               + parameterValueText (audioProcessor.apvts, "FXRATE")
-                               + "   FEEDBACK "
-                               + parameterValueText (audioProcessor.apvts, "FXSPREAD");
-            showVirusOsdMessage (algorithmLabel, value, "V1 MIX   V2 RATE   V3 FEEDBACK", true, 60000.0);
-            return;
-        }
-
-        const auto value = "TYPE "
-                           + algorithmLabel
-                           + "   MIX "
-                           + parameterValueText (audioProcessor.apvts, "FXMIX")
-                           + "   MOTION "
-                           + parameterValueText (audioProcessor.apvts, "FXRATE");
-
-        showVirusOsdMessage ("OTHERS",
-                             value,
-                             "V1 TYPE   V2 MIX   V3 MOTION",
-                             true,
-                             60000.0);
-        return;
-    }
-
-    const auto effectIndex = juce::jlimit (0, static_cast<int> (kVirusUpperFxLabels.size()) - 1, virusUpperFxLegendIndex);
-    const auto effectLabel = kVirusUpperFxLabels[static_cast<size_t> (effectIndex)];
-
-    if (effectIndex == 0)
-    {
-        const auto value = "SEND "
-                           + parameterValueText (audioProcessor.apvts, "DELAYSEND")
-                           + "   TIME "
-                           + parameterValueText (audioProcessor.apvts, "DELAYTIME")
-                           + "   FEEDBACK "
-                           + parameterValueText (audioProcessor.apvts, "DELAYFEEDBACK");
-        showVirusOsdMessage (effectLabel,
-                             value,
-                             "V1 SEND   V2 TIME   V3 FEEDBACK",
-                             true,
-                             60000.0);
-        return;
-    }
-
-    if (effectIndex == 1)
-    {
-        const auto value = "MIX "
-                           + parameterValueText (audioProcessor.apvts, "REVERBMIX")
-                           + "   TIME "
-                           + parameterValueText (audioProcessor.apvts, "REVERBTIME")
-                           + "   DAMP "
-                           + parameterValueText (audioProcessor.apvts, "REVERBDAMP");
-        showVirusOsdMessage (effectLabel,
-                             value,
-                             "V1 MIX   V2 TIME   V3 DAMP",
-                             true,
-                             60000.0);
-        return;
-    }
-
-    if (effectIndex == 2)
-    {
-        const auto value = "GAIN "
-                           + parameterValueText (audioProcessor.apvts, "LOWEQGAIN")
-                           + "   FREQ "
-                           + parameterValueText (audioProcessor.apvts, "LOWEQFREQ")
-                           + "   Q "
-                           + parameterValueText (audioProcessor.apvts, "LOWEQQ");
-        showVirusOsdMessage (effectLabel, value, "V1 GAIN   V2 FREQ   V3 Q", true, 60000.0);
-        return;
-    }
-
-    if (effectIndex == 3)
-    {
-        const auto value = "GAIN "
-                           + parameterValueText (audioProcessor.apvts, "MIDEQGAIN")
-                           + "   FREQ "
-                           + parameterValueText (audioProcessor.apvts, "MIDEQFREQ")
-                           + "   Q "
-                           + parameterValueText (audioProcessor.apvts, "MIDEQQ");
-        showVirusOsdMessage (effectLabel, value, "V1 GAIN   V2 FREQ   V3 Q", true, 60000.0);
-        return;
-    }
-
-    const auto value = "GAIN "
-                       + parameterValueText (audioProcessor.apvts, "HIGHEQGAIN")
-                       + "   FREQ "
-                       + parameterValueText (audioProcessor.apvts, "HIGHEQFREQ")
-                       + "   Q "
-                       + parameterValueText (audioProcessor.apvts, "HIGHEQQ");
-    showVirusOsdMessage (effectLabel, value, "V1 GAIN   V2 FREQ   V3 Q", true, 60000.0);
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusArpMenuOsd()
-{
-    if (! isTributeVirus())
-        return;
-
-    const auto pageIndex = juce::jlimit (0, 2, virusArpPageIndex);
-
-    if (pageIndex == 0)
-    {
-        const auto value = "MODE "
-                           + parameterValueText (audioProcessor.apvts, "ARPMODE")
-                           + "   OCT "
-                           + parameterValueText (audioProcessor.apvts, "ARPOCTAVES")
-                           + "   PAT "
-                           + parameterValueText (audioProcessor.apvts, "ARPPATTERN");
-
-        showVirusOsdMessage ("ARP MODE",
-                             value,
-                             "V1 MODE   V2 OCTAVES   V3 PATTERN",
-                             true,
-                             60000.0);
-        return;
-    }
-
-    if (pageIndex == 1)
-    {
-        const auto value = "RATE "
-                           + parameterValueText (audioProcessor.apvts, "ARPRATE")
-                           + "   NOTE LEN "
-                           + parameterValueText (audioProcessor.apvts, "ARPGATE")
-                           + "   SWING "
-                           + parameterValueText (audioProcessor.apvts, "ARPSWING");
-
-        showVirusOsdMessage ("ARP TIMING",
-                             value,
-                             "V1 RATE   V2 NOTE LEN   V3 SWING",
-                             true,
-                             60000.0);
-        return;
-    }
-
-    const auto value = "ON "
-                       + parameterValueText (audioProcessor.apvts, "ARPENABLE")
-                       + "   RHY RATE "
-                       + parameterValueText (audioProcessor.apvts, "RHYTHMGATE_RATE")
-                       + "   DEPTH "
-                       + parameterValueText (audioProcessor.apvts, "RHYTHMGATE_DEPTH");
-
-    showVirusOsdMessage ("ARPEGGIATOR",
-                         value,
-                         "V1 ON / OFF   V2 RHY RATE   V3 RHY DEPTH",
-                         true,
-                         60000.0);
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusPresetOsd()
-{
-    if (! isTributeVirus())
-        return;
-
-    const auto presetIndex = audioProcessor.getCurrentProgram();
-    auto presetName = audioProcessor.getProgramName (presetIndex);
-    if (presetName.isEmpty())
-        presetName = "Init Preset";
-    const auto presetInfo = virusPresetDisplayInfo (audioProcessor, presetName, presetIndex, audioProcessor.getNumPrograms());
-
-    showVirusOsdMessage (virusPanelModeIndex == 1 ? "MULTI" : "SINGLE",
-                         presetName,
-                         presetInfo.descriptorA + "|" + presetInfo.descriptorB + "|" + presetInfo.descriptorC,
-                         true,
-                         60000.0);
-}
-
-void AdvancedVSTiAudioProcessorEditor::clearVirusLfoMenu (bool clearOsd)
-{
-    virusActiveMatrixMenu = -1;
-    virusActiveLfoMenu = -1;
-    virusActiveOscMenu = -1;
-    virusActiveFilterMenu = -1;
-    virusActiveFxMenu = -1;
-    virusActivePresetMenu = false;
-    virusActiveArpMenu = false;
-    virusArpPageIndex = 0;
-    virusOsdPinned = false;
-    refreshVirusValueKnobBindings();
-
-    if (clearOsd)
-    {
-        virusOsdUntilMs = 0.0;
-        virusOsdTitle.clear();
-        virusOsdValue.clear();
-        virusOsdDetail.clear();
-        repaint();
-    }
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusValueKnobBindings()
-{
-    if (! isTributeVirus() || knobCards.size() <= 32 || sliderAttachments.size() <= 32)
-        return;
-
-    auto rangedParameter = [this] (const juce::String& paramId) -> juce::RangedAudioParameter*
-    {
-        return dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId));
-    };
-
-    auto bindParamKnob = [this] (int knobIndex,
-                                 const juce::String& paramId,
-                                 const juce::String& title,
-                                 const juce::String& hint)
-    {
-        bindVirusKnobToParam (knobIndex, paramId, title, hint);
-    };
-
-    auto bindMenuKnob = [this] (int knobIndex,
-                                double minValue,
-                                double maxValue,
-                                double interval,
-                                double currentValue,
-                                const juce::String& tooltip,
-                                std::function<void (double)> onChange)
-    {
-        if (! juce::isPositiveAndBelow (knobIndex, knobCards.size()) || ! juce::isPositiveAndBelow (knobIndex, static_cast<int> (sliderAttachments.size())))
-            return;
-
-        sliderAttachments[static_cast<size_t> (knobIndex)].reset();
-        auto& slider = knobCards[knobIndex]->slider;
-        slider.onValueChange = nullptr;
-        slider.setRange (minValue, maxValue, interval);
-        slider.setValue (currentValue, juce::dontSendNotification);
-        slider.setTooltip (tooltip);
-        slider.onValueChange = [safeThis = juce::Component::SafePointer<AdvancedVSTiAudioProcessorEditor> (this),
-                                knobIndex,
-                                onChange = std::move (onChange)]() mutable
-        {
-            if (safeThis == nullptr || onChange == nullptr)
-                return;
-
-            onChange (safeThis->knobCards[knobIndex]->slider.getValue());
-        };
-    };
-
-    if (virusActiveMatrixMenu >= 0)
-    {
-        const auto slotIndex = juce::jlimit (0, 5, virusActiveMatrixMenu);
-        const auto targetIndex = juce::jlimit (0, 2, virusMatrixTargetIndex);
-
-        bindParamKnob (30, virusMatrixSourceParamId (slotIndex), "Value 1", "Selected matrix source");
-        bindParamKnob (31, virusMatrixAmountParamId (slotIndex, targetIndex), "Value 2", "Selected matrix amount");
-        bindParamKnob (32, virusMatrixDestinationParamId (slotIndex, targetIndex), "Value 3", "Selected matrix destination");
-
-        knobCards[30]->slider.onValueChange = [this] { refreshVirusMatrixMenuOsd(); };
-        knobCards[31]->slider.onValueChange = [this] { refreshVirusMatrixMenuOsd(); };
-        knobCards[32]->slider.onValueChange = [this] { refreshVirusMatrixMenuOsd(); };
-        return;
-    }
-
-    if (virusActiveLfoMenu >= 0)
-    {
-        const auto lfoIndex = juce::jlimit (0, 2, virusActiveLfoMenu);
-        const auto amountParamId = virusLfoAmountParamId (lfoIndex);
-        const auto rateParamId = virusLfoRateParamId (lfoIndex);
-
-        double amountStart = 0.0;
-        double amountEnd = 1.0;
-        double amountInterval = 0.0;
-        double amountValue = 0.0;
-        if (auto* amountParam = dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (amountParamId)))
-        {
-            const auto range = amountParam->getNormalisableRange();
-            amountStart = range.start;
-            amountEnd = range.end;
-            amountInterval = range.interval;
-            amountValue = amountParam->convertFrom0to1 (amountParam->getValue());
-        }
-
-        double rateStart = 0.0;
-        double rateEnd = 1.0;
-        double rateInterval = 0.0;
-        double rateValue = 0.0;
-        if (auto* rateParam = dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (rateParamId)))
-        {
-            const auto range = rateParam->getNormalisableRange();
-            rateStart = range.start;
-            rateEnd = range.end;
-            rateInterval = range.interval;
-            rateValue = rateParam->convertFrom0to1 (rateParam->getValue());
-        }
-
-        double destinationValue = 0.0;
-        if (auto* destinationParam = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter (virusLfoDestinationParamId (lfoIndex))))
-            destinationValue = static_cast<double> (destinationParam->getIndex());
-
-        bindMenuKnob (30, amountStart, amountEnd, amountInterval, amountValue,
-                      buildControlTooltip ("Value 1", "Set LFO " + juce::String (lfoIndex + 1) + " amount"),
-                      [this, lfoIndex] (double rawValue)
-                      {
-                          setParameterActualValue (audioProcessor.apvts, virusLfoAmountParamId (lfoIndex), static_cast<float> (rawValue));
-                          setParameterActualValue (audioProcessor.apvts, virusLfoEnableParamId (lfoIndex), std::abs (rawValue) > 0.0001 ? 1.0f : 0.0f);
-                          syncVirusPanelButtons();
-                          refreshVirusLfoMenuOsd();
-                      });
-
-        bindMenuKnob (31, rateStart, rateEnd, rateInterval, rateValue,
-                      buildControlTooltip ("Value 2", "Set LFO " + juce::String (lfoIndex + 1) + " rate"),
-                      [this, lfoIndex] (double rawValue)
-                      {
-                          setParameterActualValue (audioProcessor.apvts, virusLfoRateParamId (lfoIndex), static_cast<float> (rawValue));
-                          refreshVirusLfoMenuOsd();
-                      });
-
-        bindMenuKnob (32, 0.0, static_cast<double> (kVirusModDestinationLabels.size() - 1), 1.0,
-                      destinationValue,
-                      buildControlTooltip ("Value 3", "Cycle LFO " + juce::String (lfoIndex + 1) + " destination"),
-                      [this, lfoIndex] (double rawValue)
-                      {
-                          setParameterActualValue (audioProcessor.apvts,
-                                                   virusLfoDestinationParamId (lfoIndex),
-                                                   static_cast<float> (juce::roundToInt (rawValue)));
-                          syncVirusPanelButtons();
-                          refreshVirusLfoMenuOsd();
-                          repaint();
-                      });
-        return;
-    }
-
-    if (virusActiveOscMenu >= 0)
-    {
-        const auto oscIndex = juce::jlimit (0, 2, virusActiveOscMenu);
-        const auto waveParamId = oscIndex == 0 ? "OSCTYPE" : (oscIndex == 1 ? "OSC2TYPE" : "OSC3TYPE");
-        const auto shapeParamId = oscIndex == 0 ? "OSC1PW" : (oscIndex == 1 ? "OSC2PW" : "OSC3PW");
-        const auto semiParamId = oscIndex == 0 ? "OSC1SEMITONE" : (oscIndex == 1 ? "OSC2SEMITONE" : "OSC3SEMITONE");
-
-        bindParamKnob (30, waveParamId, "Value 1", "Selected oscillator wave");
-        bindParamKnob (31, shapeParamId, "Value 2", "Selected oscillator shape / pulse width");
-        bindParamKnob (32, semiParamId, "Value 3", "Selected oscillator semitone");
-
-        knobCards[30]->slider.onValueChange = [this] { refreshVirusOscMenuOsd(); };
-        knobCards[31]->slider.onValueChange = [this] { refreshVirusOscMenuOsd(); };
-        knobCards[32]->slider.onValueChange = [this] { refreshVirusOscMenuOsd(); };
-        return;
-    }
-
-    if (virusActiveFilterMenu >= 0)
-    {
-        const auto filterPage = juce::jlimit (0, 2, virusActiveFilterMenu);
-        if (filterPage < 2)
-        {
-            const auto typeParamId = filterPage == 0 ? "FILTERTYPE" : "FILTER2TYPE";
-            const auto slopeParamId = filterPage == 0 ? "FILTERSLOPE" : "FILTER2SLOPE";
-            const auto enableParamId = filterPage == 0 ? "FILTER1ENABLE" : "FILTER2ENABLE";
-
-            bindParamKnob (30, typeParamId, "Value 1", "Filter mode");
-            bindParamKnob (31, slopeParamId, "Value 2", "Filter slope");
-            bindParamKnob (32, enableParamId, "Value 3", "Filter enabled");
-
-            knobCards[30]->slider.onValueChange = [this] { syncVirusPanelButtons(); refreshVirusFilterMenuOsd(); };
-            knobCards[31]->slider.onValueChange = [this] { syncVirusPanelButtons(); refreshVirusFilterMenuOsd(); };
-            knobCards[32]->slider.onValueChange = [this] { syncVirusPanelButtons(); refreshVirusFilterMenuOsd(); };
-            return;
-        }
-
-        bindParamKnob (30, "FILTERBALANCE", "Value 1", "Filter balance");
-        bindParamKnob (31, "FILTERENVAMOUNT", "Value 2", "Filter envelope amount");
-        bindParamKnob (32, "CUTOFF2", "Value 3", "Filter 2 cutoff offset");
-
-        knobCards[30]->slider.onValueChange = [this] { refreshVirusFilterMenuOsd(); };
-        knobCards[31]->slider.onValueChange = [this] { refreshVirusFilterMenuOsd(); };
-        knobCards[32]->slider.onValueChange = [this] { refreshVirusFilterMenuOsd(); };
-        return;
-    }
-
-    if (virusActiveFxMenu >= 0)
-    {
-        if (virusActiveFxMenu == 0)
-        {
-            switch (juce::jlimit (0, 4, virusUpperFxLegendIndex))
-            {
-                case 0:
-                    bindParamKnob (30, "DELAYSEND", "Value 1", "Delay send");
-                    bindParamKnob (31, "DELAYTIME", "Value 2", "Delay time");
-                    bindParamKnob (32, "DELAYFEEDBACK", "Value 3", "Delay feedback");
-                    break;
-                case 1:
-                    bindParamKnob (30, "REVERBMIX", "Value 1", "Reverb mix");
-                    bindParamKnob (31, "REVERBTIME", "Value 2", "Reverb time");
-                    bindParamKnob (32, "REVERBDAMP", "Value 3", "Reverb damping");
-                    break;
-                case 2:
-                    bindParamKnob (30, "LOWEQGAIN", "Value 1", "Low EQ gain");
-                    bindParamKnob (31, "LOWEQFREQ", "Value 2", "Low EQ frequency");
-                    bindParamKnob (32, "LOWEQQ", "Value 3", "Low EQ Q");
-                    break;
-                case 3:
-                    bindParamKnob (30, "MIDEQGAIN", "Value 1", "Mid EQ gain");
-                    bindParamKnob (31, "MIDEQFREQ", "Value 2", "Mid EQ frequency");
-                    bindParamKnob (32, "MIDEQQ", "Value 3", "Mid EQ Q");
-                    break;
-                default:
-                    bindParamKnob (30, "HIGHEQGAIN", "Value 1", "High EQ gain");
-                    bindParamKnob (31, "HIGHEQFREQ", "Value 2", "High EQ frequency");
-                    bindParamKnob (32, "HIGHEQQ", "Value 3", "High EQ Q");
-                    break;
-            }
-
-            knobCards[30]->slider.onValueChange = [this] { refreshVirusFxMenuOsd (false); };
-            knobCards[31]->slider.onValueChange = [this] { refreshVirusFxMenuOsd (false); };
-            knobCards[32]->slider.onValueChange = [this] { refreshVirusFxMenuOsd (false); };
-            return;
-        }
-
-        const auto lowerFxType = [this] () -> int
-        {
-            if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter ("FXTYPE")))
-                return juce::jlimit (0, parameter->choices.size() - 1, parameter->getIndex());
-            return 0;
-        }();
-
-        switch (lowerFxType)
-        {
-            case 1:
-                bindParamKnob (30, "FXMIX", "Value 1", "Distortion mix");
-                bindParamKnob (31, "FXINTENSITY", "Value 2", "Distortion drive");
-                bindParamKnob (32, "FXCOLOUR", "Value 3", "Distortion tone");
-                break;
-            case 2:
-                bindParamKnob (30, "FXMIX", "Value 1", "Character mix");
-                bindParamKnob (31, "FXCOLOUR", "Value 2", "Character colour");
-                bindParamKnob (32, "FXSPREAD", "Value 3", "Character bias");
-                break;
-            case 3:
-                bindParamKnob (30, "FXMIX", "Value 1", "Chorus mix");
-                bindParamKnob (31, "FXRATE", "Value 2", "Chorus rate");
-                bindParamKnob (32, "FXINTENSITY", "Value 3", "Chorus depth");
-                break;
-            case 4:
-                bindParamKnob (30, "FXMIX", "Value 1", "Phaser mix");
-                bindParamKnob (31, "FXRATE", "Value 2", "Phaser rate");
-                bindParamKnob (32, "FXSPREAD", "Value 3", "Phaser feedback");
-                break;
-            default:
-                bindParamKnob (30, "FXTYPE", "Value 1", "Other effect algorithm");
-                bindParamKnob (31, "FXMIX", "Value 2", "Other effect mix");
-                bindParamKnob (32, "FXRATE", "Value 3", "Other effect motion");
-                break;
-        }
-
-        knobCards[30]->slider.onValueChange = [this] { syncVirusPanelButtons(); refreshVirusFxMenuOsd (true); };
-        knobCards[31]->slider.onValueChange = [this] { refreshVirusFxMenuOsd (true); };
-        knobCards[32]->slider.onValueChange = [this] { refreshVirusFxMenuOsd (true); };
-        return;
-    }
-
-    if (virusActiveArpMenu)
-    {
-        switch (juce::jlimit (0, 2, virusArpPageIndex))
-        {
-            case 0:
-                bindParamKnob (30, "ARPMODE", "Value 1", "Arpeggiator mode");
-                bindParamKnob (31, "ARPOCTAVES", "Value 2", "Arpeggiator octave span");
-                bindParamKnob (32, "ARPPATTERN", "Value 3", "Arpeggiator rhythm pattern");
-                break;
-            case 1:
-                bindParamKnob (30, "ARPRATE", "Value 1", "Arpeggiator rate");
-                bindParamKnob (31, "ARPGATE", "Value 2", "Arpeggiator note length");
-                bindParamKnob (32, "ARPSWING", "Value 3", "Arpeggiator swing amount");
-                break;
-            default:
-                bindParamKnob (30, "ARPENABLE", "Value 1", "Arpeggiator on / off");
-                bindParamKnob (31, "RHYTHMGATE_RATE", "Value 2", "Rhythm gate rate");
-                bindParamKnob (32, "RHYTHMGATE_DEPTH", "Value 3", "Rhythm gate depth");
-                break;
-        }
-
-        knobCards[30]->slider.onValueChange = [this] { syncVirusPanelButtons(); refreshVirusArpMenuOsd(); };
-        knobCards[31]->slider.onValueChange = [this] { refreshVirusArpMenuOsd(); };
-        knobCards[32]->slider.onValueChange = [this] { refreshVirusArpMenuOsd(); };
-        return;
-    }
-
-    if (virusActivePresetMenu)
-    {
-        bindParamKnob (30, "PRESET", "Value 1", "Preset");
-        bindParamKnob (31, "PRESET", "Value 2", "Preset");
-        bindParamKnob (32, "PRESET", "Value 3", "Preset");
-
-        knobCards[30]->slider.onValueChange = [this] { refreshVirusPresetOsd(); };
-        knobCards[31]->slider.onValueChange = [this] { refreshVirusPresetOsd(); };
-        knobCards[32]->slider.onValueChange = [this] { refreshVirusPresetOsd(); };
-        return;
-    }
-
-    bindParamKnob (30, "ARPRATE", "Value 1", "Arp rate");
-    bindParamKnob (31, "RHYTHMGATE_RATE", "Value 2", "Rhythm gate rate");
-    bindParamKnob (32, "RHYTHMGATE_DEPTH", "Value 3", "Rhythm gate depth");
-}
-
-void AdvancedVSTiAudioProcessorEditor::refreshVirusShiftAwareKnobBindings()
-{
-    if (! isTributeVirus() || knobCards.size() <= 37 || sliderAttachments.size() <= 37)
-        return;
-
-    const auto specs = buildKnobSpecs();
-
-    auto restoreStaticPrimary = [this, &specs] (int knobIndex)
-    {
-        if (! juce::isPositiveAndBelow (knobIndex, static_cast<int> (specs.size())))
-            return;
-
-        const auto& spec = specs[static_cast<size_t> (knobIndex)];
-        bindVirusKnobToParam (knobIndex, spec.paramId, spec.title, spec.hint);
-    };
-
-    auto bindOscKnob = [this] (int knobIndex,
-                               const juce::String& paramId,
-                               const juce::String& title,
-                               const juce::String& hint,
-                               bool refreshOscMenu)
-    {
-        bindVirusKnobToParam (knobIndex,
-                              paramId,
-                              title,
-                              hint,
-                              [this, paramId, title, hint, refreshOscMenu]
-                              {
-                                  showVirusOsdForParam (paramId, title, hint);
-                                  if (refreshOscMenu && virusActiveOscMenu >= 0)
-                                      refreshVirusOscMenuOsd();
-                              });
-    };
-
-    auto bindLfoKnob = [this] (int knobIndex,
-                               const juce::String& paramId,
-                               const juce::String& title,
-                               const juce::String& hint,
-                               bool refreshLfoMenu)
-    {
-        bindVirusKnobToParam (knobIndex,
-                              paramId,
-                              title,
-                              hint,
-                              [this, paramId, title, hint, refreshLfoMenu]
-                              {
-                                  showVirusOsdForParam (paramId, title, hint);
-                                  if (refreshLfoMenu && virusActiveLfoMenu >= 0)
-                                      refreshVirusLfoMenuOsd();
-                              });
-    };
-
-    const auto oscIndex = juce::jlimit (0, 2, virusOscillatorIndex);
-    const auto oscLabel = "OSC " + juce::String (oscIndex + 1);
-    const auto oscWaveParamId = oscIndex == 0 ? "OSCTYPE" : (oscIndex == 1 ? "OSC2TYPE" : "OSC3TYPE");
-    const auto oscShapeParamId = oscIndex == 0 ? "OSC1PW" : (oscIndex == 1 ? "OSC2PW" : "OSC3PW");
-    const auto oscSemitoneParamId = oscIndex == 0 ? "OSC1SEMITONE" : (oscIndex == 1 ? "OSC2SEMITONE" : "OSC3SEMITONE");
-    const auto oscDetuneParamId = oscIndex == 0 ? "OSC1DETUNE" : (oscIndex == 1 ? "OSC2DETUNE" : "OSC3DETUNE");
-
-    const auto lfoIndex = juce::jlimit (0, 2, virusModulatorIndex);
-    const auto lfoLabel = "LFO " + juce::String (lfoIndex + 1);
-
-    if (! virusShiftMode)
-    {
-        bindLfoKnob (3,
-                     virusLfoRateParamId (lfoIndex),
-                     lfoLabel + " Rate",
-                     "Speed for the selected LFO",
-                     true);
-        bindOscKnob (7, oscWaveParamId, oscLabel + " Wave", "Waveform for the selected oscillator", true);
-        bindOscKnob (15, oscShapeParamId, oscLabel + " Wave Select / PW", "Pulse width / shape for the selected oscillator", true);
-        bindOscKnob (8, oscSemitoneParamId, oscLabel + " Semitone", "Tune the selected oscillator in semitones", true);
-        bindOscKnob (16, oscDetuneParamId, oscLabel + " Detune", "Fine tune the selected oscillator", true);
-
-        for (const auto knobIndex : { 9, 10, 11, 12, 13, 18, 19, 26, 29, 35, 36, 37 })
-            restoreStaticPrimary (knobIndex);
-
-        return;
-    }
-
-    bindLfoKnob (3,
-                 virusLfoAmountParamId (lfoIndex),
-                 lfoLabel + " Contour",
-                 "Shift: selected LFO amount",
-                 false);
-    bindOscKnob (7, oscShapeParamId, oscLabel + " Shape", "Shift: selected oscillator shape / pulse width", false);
-    bindOscKnob (8, "PORTAMENTO", "Portamento", "Shift: note glide time", false);
-    bindOscKnob (9, "PANORAMA", "Panorama", "Shift: stereo panorama", false);
-    bindOscKnob (10, "SUBOSCLEVEL", "OSC3 Volume", "Shift: oscillator 3 / sub volume", false);
-    bindOscKnob (11, "RINGMOD", "Ring Modulator", "Shift: ring mod depth", false);
-    bindOscKnob (12, "SATURATIONTYPE", "Saturation Type", "Shift: drive character", false);
-    bindOscKnob (13, "FMENABLE", "FM Mode", "Shift: FM on / off", false);
-    bindOscKnob (16, "DETUNE", "Unison Detune", "Shift: global unison spread", false);
-    bindOscKnob (18, "RESONANCE2", "Resonance 2", "Shift: filter 2 resonance", false);
-    bindOscKnob (19, "KEYFOLLOW", "Keyfollow", "Shift: note tracking into the filters", false);
-    bindOscKnob (26, "MASTERLEVEL", "Patch Volume", "Shift: patch output level", false);
-    bindOscKnob (29, "ARPRATE", "Tempo", "Shift: arp / tempo rate", false);
-
-    const int eqBandIndex = virusUpperFxLegendIndex >= 2 ? juce::jlimit (2, 4, virusUpperFxLegendIndex) : 2;
-    const juce::String eqPrefix = eqBandIndex == 2 ? "LOWEQ" : (eqBandIndex == 3 ? "MIDEQ" : "HIGHEQ");
-    const juce::String eqLabel = eqBandIndex == 2 ? "Low EQ" : (eqBandIndex == 3 ? "Mid EQ" : "High EQ");
-
-    bindOscKnob (35, eqPrefix + "GAIN", eqLabel + " Gain", juce::String ("Shift: ") + eqLabel + " gain", false);
-    bindOscKnob (36, eqPrefix + "FREQ", eqLabel + " Freq", juce::String ("Shift: ") + eqLabel + " frequency", false);
-    bindOscKnob (37, eqPrefix + "Q", eqLabel + " Q", juce::String ("Shift: ") + eqLabel + " Q", false);
-}
-
-void AdvancedVSTiAudioProcessorEditor::syncVirusPanelButtons()
-{
-    if (! isTributeVirus())
-        return;
-
-    auto rangedParameter = [this] (const juce::String& paramId) -> juce::RangedAudioParameter*
-    {
-        return dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId));
-    };
-
-    if (auto* button = findVirusPanelButton ("arpOn"))
-    {
-        bool enabled = audioProcessor.isArpHoldEnabled();
-        if (! virusShiftMode)
-            if (auto* parameter = rangedParameter ("ARPENABLE"))
-                enabled = parameter->getValue() >= 0.5f;
-
-        button->setToggleState (enabled, juce::dontSendNotification);
-    }
-
-    if (auto* parameter = rangedParameter ("MONOENABLE"))
-        if (auto* button = findVirusPanelButton ("mono"))
-            button->setToggleState (parameter->getValue() >= 0.5f, juce::dontSendNotification);
-
-    if (auto* parameter = rangedParameter ("FILTER1ENABLE"))
-    {
-        const bool enabled = parameter->getValue() >= 0.5f;
-        if (auto* button = findVirusPanelButton ("filter1ActiveLed"))
-            button->setToggleState (enabled, juce::dontSendNotification);
-        if (auto* button = findVirusPanelButton ("filter2Focus"))
-            button->setToggleState (enabled, juce::dontSendNotification);
-    }
-
-    if (auto* parameter = rangedParameter ("FILTER2ENABLE"))
-    {
-        const bool enabled = parameter->getValue() >= 0.5f;
-        if (auto* button = findVirusPanelButton ("filter2ActiveLed"))
-            button->setToggleState (enabled, juce::dontSendNotification);
-        if (auto* button = findVirusPanelButton ("filterSelect"))
-            button->setToggleState (enabled, juce::dontSendNotification);
-    }
-
-    if (auto* button = findVirusPanelButton ("filter1Focus"))
-        button->setToggleState (virusFilterEditIndex == 0, juce::dontSendNotification);
-
-    auto syncFilterModeColumn = [this, rangedParameter] (const juce::String& paramId, const juce::String& prefix)
-    {
-        int filterTypeIndex = 0;
-        if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (rangedParameter (paramId)))
-            filterTypeIndex = juce::jlimit (0, parameter->choices.size() - 1, parameter->getIndex());
-
-        if (auto* button = findVirusPanelButton (prefix + "Lp"))
-            button->setToggleState (filterTypeIndex == 0, juce::dontSendNotification);
-        if (auto* button = findVirusPanelButton (prefix + "Hp"))
-            button->setToggleState (filterTypeIndex == 2, juce::dontSendNotification);
-        if (auto* button = findVirusPanelButton (prefix + "Bp"))
-            button->setToggleState (filterTypeIndex == 1, juce::dontSendNotification);
-        if (auto* button = findVirusPanelButton (prefix + "Bs"))
-            button->setToggleState (filterTypeIndex == 3, juce::dontSendNotification);
-    };
-
-    syncFilterModeColumn ("FILTERTYPE", "filter1Mode");
-    syncFilterModeColumn ("FILTER2TYPE", "filter2Mode");
-
-    const std::array<const char*, 6> matrixSlotKeys { "matrixSlot1", "matrixSlot2", "matrixSlot3", "matrixSlot4", "matrixSlot5", "matrixSlot6" };
-    for (int index = 0; index < static_cast<int> (matrixSlotKeys.size()); ++index)
-        if (auto* button = findVirusPanelButton (matrixSlotKeys[static_cast<size_t> (index)]))
-            button->setToggleState (virusMatrixSlotIndex == index, juce::dontSendNotification);
-
-    const std::array<const char*, 3> modKeys { "modLfo1", "modLfo2", "modLfo3" };
-    for (int index = 0; index < static_cast<int> (modKeys.size()); ++index)
-        if (auto* button = findVirusPanelButton (modKeys[static_cast<size_t> (index)]))
-            button->setToggleState (virusModulatorIndex == index, juce::dontSendNotification);
-
-    const auto selectedShapeParamId = [this] () -> juce::String
-    {
-        switch (virusModulatorIndex)
-        {
-            case 1: return "LFO2SHAPE";
-            case 2: return "LFO3SHAPE";
-            default: return "LFO1SHAPE";
-        }
-    }();
-
-    const auto selectedEnvModeParamId = [this] () -> juce::String
-    {
-        switch (virusModulatorIndex)
-        {
-            case 1: return "LFO2ENVMODE";
-            case 2: return "LFO3ENVMODE";
-            default: return "LFO1ENVMODE";
-        }
-    }();
-
-    if (auto* button = findVirusPanelButton ("modEnvMode"))
-        if (auto* parameter = rangedParameter (selectedEnvModeParamId))
-            button->setToggleState (parameter->getValue() >= 0.5f, juce::dontSendNotification);
-
-    if (auto* button = findVirusPanelButton ("modShape"))
-        if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (rangedParameter (selectedShapeParamId)))
-            button->setToggleState (parameter->getIndex() != 0, juce::dontSendNotification);
-
-    const std::array<const char*, 3> oscKeys { "oscLed1", "oscLed2", "oscLed3" };
-    for (int index = 0; index < static_cast<int> (oscKeys.size()); ++index)
-        if (auto* button = findVirusPanelButton (oscKeys[static_cast<size_t> (index)]))
-            button->setToggleState (virusOscillatorIndex == index, juce::dontSendNotification);
-
-    const std::array<const char*, 5> upperFxKeys { "fxDelay", "fxReverb", "fxLowEq", "fxMidEq", "fxHighEq" };
-    for (int index = 0; index < static_cast<int> (upperFxKeys.size()); ++index)
-        if (auto* button = findVirusPanelButton (upperFxKeys[static_cast<size_t> (index)]))
-            button->setToggleState (virusUpperFxLegendIndex == index, juce::dontSendNotification);
-
-    if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (rangedParameter ("FXTYPE")))
-    {
-        const auto fxIndex = juce::jlimit (0, parameter->choices.size() - 1, parameter->getIndex());
-        if (fxIndex == 1) virusLowerFxLegendIndex = 0;
-        else if (fxIndex == 2) virusLowerFxLegendIndex = 1;
-        else if (fxIndex == 3) virusLowerFxLegendIndex = 2;
-        else if (fxIndex == 4) virusLowerFxLegendIndex = 3;
-        else if (fxIndex >= 5) virusLowerFxLegendIndex = 4;
-    }
-
-    const std::array<const char*, 5> lowerFxKeys { "fxDistortion", "fxCharacter", "fxChorus", "fxPhaser", "fxOthers" };
-    for (int index = 0; index < static_cast<int> (lowerFxKeys.size()); ++index)
-        if (auto* button = findVirusPanelButton (lowerFxKeys[static_cast<size_t> (index)]))
-            button->setToggleState (virusLowerFxLegendIndex == index, juce::dontSendNotification);
-
-    if (auto* button = findVirusPanelButton ("displayShift"))
-        button->setToggleState (virusShiftMode, juce::dontSendNotification);
-
-    const std::array<const char*, 2> panelModeKeys { "multi", "single" };
-    for (int index = 0; index < static_cast<int> (panelModeKeys.size()); ++index)
-        if (auto* button = findVirusPanelButton (panelModeKeys[static_cast<size_t> (index)]))
-            button->setToggleState (virusPanelModeIndex == index + 1, juce::dontSendNotification);
-}
-
-void AdvancedVSTiAudioProcessorEditor::updateVirusOscillatorBindings()
-{
-    if (! isTributeVirus() || sliderAttachments.size() <= 16 || knobCards.size() <= 16)
-        return;
-
-    auto rangedParameter = [this] (const juce::String& paramId) -> juce::RangedAudioParameter*
-    {
-        return dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId));
-    };
-
-    const std::array<std::array<const char*, 4>, 3> paramIds {{
-        {{ "OSCTYPE",  "OSC1PW", "OSC1SEMITONE", "OSC1DETUNE" }},
-        {{ "OSC2TYPE", "OSC2PW", "OSC2SEMITONE", "OSC2DETUNE" }},
-        {{ "OSC3TYPE", "OSC3PW", "OSC3SEMITONE", "OSC3DETUNE" }}
-    }};
-
-    const std::array<int, 4> knobIndices { 7, 15, 8, 16 };
-    const std::array<std::array<juce::String, 4>, 3> tooltips {{
-        {{
-            buildControlTooltip ("OSC 1 Wave", "Waveform for oscillator 1"),
-            buildControlTooltip ("OSC 1 Wave Select / PW", "Pulse width / shape for oscillator 1"),
-            buildControlTooltip ("OSC 1 Semitone", "Tune oscillator 1 in semitones"),
-            buildControlTooltip ("OSC 1 Detune", "Fine tune oscillator 1")
-        }},
-        {{
-            buildControlTooltip ("OSC 2 Wave", "Waveform for oscillator 2"),
-            buildControlTooltip ("OSC 2 Wave Select / PW", "Pulse width / shape for oscillator 2"),
-            buildControlTooltip ("OSC 2 Semitone", "Tune oscillator 2 in semitones"),
-            buildControlTooltip ("OSC 2 Detune", "Fine tune oscillator 2")
-        }},
-        {{
-            buildControlTooltip ("OSC 3 Wave", "Waveform for oscillator 3 / sub oscillator"),
-            buildControlTooltip ("OSC 3 Wave Select / PW", "Pulse width / shape for oscillator 3"),
-            buildControlTooltip ("OSC 3 Semitone", "Tune oscillator 3 in semitones"),
-            buildControlTooltip ("OSC 3 Detune", "Fine tune oscillator 3")
-        }}
-    }};
-
-    const auto oscIndex = juce::jlimit (0, 2, virusOscillatorIndex);
-    for (int localIndex = 0; localIndex < static_cast<int> (knobIndices.size()); ++localIndex)
-    {
-        const auto knobIndex = knobIndices[static_cast<size_t> (localIndex)];
-        const auto paramId = juce::String (paramIds[static_cast<size_t> (oscIndex)][static_cast<size_t> (localIndex)]);
-        if (auto* parameter = rangedParameter (paramId))
-            knobCards[knobIndex]->slider.setValue (parameter->convertFrom0to1 (parameter->getValue()), juce::dontSendNotification);
-
-        sliderAttachments[static_cast<size_t> (knobIndex)] =
-            std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts,
-                                                                                     paramId,
-                                                                                     knobCards[knobIndex]->slider);
-        knobCards[knobIndex]->slider.setTooltip (tooltips[static_cast<size_t> (oscIndex)][static_cast<size_t> (localIndex)]);
-    }
-
-    refreshVirusShiftAwareKnobBindings();
-}
-
-void AdvancedVSTiAudioProcessorEditor::updateVirusModulatorBindings()
-{
-    if (! isTributeVirus() || sliderAttachments.size() <= 3 || knobCards.size() <= 3)
-        return;
-
-    auto rangedParameter = [this] (const juce::String& paramId) -> juce::RangedAudioParameter*
-    {
-        return dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId));
-    };
-
-    const auto lfoIndex = juce::jlimit (0, 2, virusModulatorIndex);
-    const auto rateParamId = virusLfoRateParamId (lfoIndex);
-
-    if (auto* parameter = rangedParameter (rateParamId))
-        knobCards[3]->slider.setValue (parameter->convertFrom0to1 (parameter->getValue()), juce::dontSendNotification);
-
-    sliderAttachments[3] =
-        std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts,
-                                                                                 rateParamId,
-                                                                                 knobCards[3]->slider);
-    knobCards[3]->slider.setTooltip (buildControlTooltip ("LFO " + juce::String (lfoIndex + 1) + " Rate",
-                                                          "Speed for the selected LFO"));
-    knobCards[3]->slider.onValueChange = [this, lfoIndex]
-    {
-        showVirusOsdForParam (virusLfoRateParamId (lfoIndex),
-                              "LFO " + juce::String (lfoIndex + 1) + " Rate",
-                              "Selected LFO speed");
-        if (virusActiveLfoMenu >= 0)
-            refreshVirusLfoMenuOsd();
-    };
-
-    refreshVirusShiftAwareKnobBindings();
-}
-
-AdvancedVSTiAudioProcessorEditor::LedToggleButton* AdvancedVSTiAudioProcessorEditor::addVirusPanelButton (
-    const juce::String& key,
-    const juce::String& text,
-    const juce::String& tooltip,
-    bool latching)
-{
-    auto* button = virusPanelButtons.add (new LedToggleButton (theme, text, latching));
-    button->setTooltip (buildControlTooltip (humanizeVirusControlKey (key), tooltip));
-    button->setClickingTogglesState (latching);
-    addAndMakeVisible (button);
-    virusPanelButtonKeys.push_back (key);
-    return button;
-}
-
-AdvancedVSTiAudioProcessorEditor::LedToggleButton* AdvancedVSTiAudioProcessorEditor::findVirusPanelButton (const juce::String& key) const
-{
-    for (int index = 0; index < virusPanelButtons.size() && index < static_cast<int> (virusPanelButtonKeys.size()); ++index)
-    {
-        if (virusPanelButtonKeys[static_cast<size_t> (index)] == key)
-            return virusPanelButtons[index];
-    }
-
-    return nullptr;
-}
-
-void AdvancedVSTiAudioProcessorEditor::buildVirusPanelButtons()
-{
-    if (! isTributeVirus() || ! virusPanelButtons.isEmpty())
-        return;
-
-    auto addPanelButton = [this] (const juce::String& key, const juce::String& tooltip, bool latching = true)
-    {
-        return addVirusPanelButton (key, {}, tooltip, latching);
-    };
-
-    auto addMomentaryButton = [&addPanelButton] (const juce::String& key, const juce::String& tooltip)
-    {
-        return addPanelButton (key, tooltip, false);
-    };
-
-    addMomentaryButton ("arpEdit", "ARP EDIT: open the arpeggiator page");
-    addPanelButton ("arpOn", "ARP ON: enable arp playback   SHIFT+ARP ON: hold");
-    addMomentaryButton ("matrixDest", "Decrease the selected modulation depth");
-    addMomentaryButton ("matrixSource", "Cycle the modulation source focus");
-    addMomentaryButton ("matrixSelect", "Cycle the matrix slot LED");
-    addPanelButton ("matrixSlot1", "Select matrix slot 1");
-    addPanelButton ("matrixSlot2", "Select matrix slot 2");
-    addPanelButton ("matrixSlot3", "Select matrix slot 3");
-    addPanelButton ("matrixSlot4", "Select matrix slot 4");
-    addPanelButton ("matrixSlot5", "Select matrix slot 5");
-    addPanelButton ("matrixSlot6", "Select matrix slot 6");
-    addPanelButton ("modLfo1", "LFO 1 focus indicator");
-    addPanelButton ("modLfo2", "LFO 2 focus indicator");
-    addPanelButton ("modLfo3", "LFO 3 focus indicator");
-    addMomentaryButton ("modEdit", "EDIT: cycle the active modulation source focus");
-    addMomentaryButton ("modEnvMode", "ENV MODE: toggle note-triggered motion for the selected LFO");
-    addMomentaryButton ("modShape", "SHAPE: cycle the waveform for the selected LFO");
-    addMomentaryButton ("modSelect", "SELECT: focus LFO 1, then cycle its destination LED");
-    addMomentaryButton ("modAssign", "SELECT: focus LFO 2, then cycle its destination LED");
-    addMomentaryButton ("modSelectRight", "SELECT: focus LFO 3, then cycle its destination LED");
-    addPanelButton ("oscLed1", "Editing oscillator 1");
-    addPanelButton ("oscLed2", "Editing oscillator 2");
-    addPanelButton ("oscLed3", "Editing oscillator 3");
-    addMomentaryButton ("oscSelect", "SELECT: cycle the active oscillator edit focus");
-    addMomentaryButton ("oscEdit", "EDIT: step the waveform for the selected oscillator");
-    addPanelButton ("osc3On", "Enable oscillator 3 / sub osc");
-    addPanelButton ("mono", "MONO: enable mono voice mode   SHIFT+MONO: panic");
-    addPanelButton ("syncPanel", "Enable oscillator sync");
-    addPanelButton ("fmMode", "Enable FM");
-    addMomentaryButton ("fxSelectA", "Decrease the selected upper FX target");
-    addMomentaryButton ("fxEditA", "Increase the selected upper FX target");
-    addMomentaryButton ("fxSelectB", "Decrease lower FX depth");
-    addMomentaryButton ("fxEditB", "Increase lower FX depth");
-    addPanelButton ("fxDelay", "Select delay send quick edit");
-    addPanelButton ("fxReverb", "Select reverb quick edit");
-    addPanelButton ("fxLowEq", "Select low-band quick edit");
-    addPanelButton ("fxMidEq", "Select mid-band quick edit");
-    addPanelButton ("fxHighEq", "Select high-band quick edit");
-    addPanelButton ("fxDistortion", "Select distortion effect");
-    addPanelButton ("fxCharacter", "Select character depth quick edit");
-    addPanelButton ("fxChorus", "Select chorus effect");
-    addPanelButton ("fxPhaser", "Select phaser effect");
-    addPanelButton ("fxOthers", "Select flanger / other effect");
-    addMomentaryButton ("transposeDown", "Transpose down one octave");
-    addMomentaryButton ("transposeUp", "Transpose up one octave");
-    addMomentaryButton ("displayExit", "Previous preset");
-    addMomentaryButton ("displayTap", "Next preset");
-    addMomentaryButton ("displayEdit", "EDIT: open oscillator page   SHIFT+EDIT: multi edit");
-    addMomentaryButton ("displayConfig", "CONFIG: configuration page   SHIFT+CONFIG: remote page");
-    addMomentaryButton ("displayStore", "STORE: save / step storage page   SHIFT+STORE: random patch");
-    addMomentaryButton ("displayUndo", "UNDO: last edit   SHIFT+UNDO: help");
-    addPanelButton ("displayShift", "SHIFT: latch secondary red legends");
-    addMomentaryButton ("displaySearch", "SEARCH: preset browser   SHIFT+SEARCH: audition current preset");
-    addMomentaryButton ("partLeft", "Previous preset");
-    addMomentaryButton ("part", "Next preset");
-    addPanelButton ("multi", "Select multi panel mode");
-    addPanelButton ("single", "Select single panel mode");
-    addMomentaryButton ("parameters", "Previous part / multi / single panel mode");
-    addMomentaryButton ("parametersNext", "Next part / multi / single panel mode");
-    addMomentaryButton ("valueProgram", "Previous preset");
-    addMomentaryButton ("valueProgramNext", "Next preset");
-    addMomentaryButton ("filterEdit", "Toggle the active filter focus");
-    addPanelButton ("filter1Focus", "Select filter 1 for editing and step its type");
-    addMomentaryButton ("filterMode", "Cycle filter 2 type");
-    addPanelButton ("filter2Focus", "SELECT: toggle filter 1 enabled");
-    addPanelButton ("filterSelect", "SELECT: toggle filter 2 enabled");
-    addPanelButton ("filter1ActiveLed", "Toggle filter 1 enabled");
-    addPanelButton ("filter2ActiveLed", "Toggle filter 2 enabled");
-    addPanelButton ("filter1ModeLp", "Filter 1 low-pass active");
-    addPanelButton ("filter1ModeHp", "Filter 1 high-pass active");
-    addPanelButton ("filter1ModeBp", "Filter 1 band-pass active");
-    addPanelButton ("filter1ModeBs", "Filter 1 band-stop / notch active");
-    addPanelButton ("filter2ModeLp", "Filter 2 low-pass active");
-    addPanelButton ("filter2ModeHp", "Filter 2 high-pass active");
-    addPanelButton ("filter2ModeBp", "Filter 2 band-pass active");
-    addPanelButton ("filter2ModeBs", "Filter 2 band-stop / notch active");
-
-    auto rangedParameter = [this] (const juce::String& paramId) -> juce::RangedAudioParameter*
-    {
-        return dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId));
-    };
-
-    auto commitActualValue = [this] (juce::RangedAudioParameter& parameter, float actualValue)
-    {
-        const auto legalValue = parameter.getNormalisableRange().snapToLegalValue (actualValue);
-        parameter.beginChangeGesture();
-        parameter.setValueNotifyingHost (parameter.convertTo0to1 (legalValue));
-        parameter.endChangeGesture();
-        if (auto* parameterWithId = dynamic_cast<juce::AudioProcessorParameterWithID*> (&parameter))
-            showVirusOsdForParam (parameterWithId->paramID, parameter.getName (36));
-        else
-            showVirusOsdMessage (parameter.getName (36), parameter.getCurrentValueAsText());
-    };
-
-    auto stepChoiceParameter = [rangedParameter, commitActualValue] (const juce::String& paramId, int delta)
-    {
-        if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (rangedParameter (paramId)))
-        {
-            const int choiceCount = parameter->choices.size();
-            if (choiceCount <= 0)
-                return;
-
-            const int currentIndex = juce::jlimit (0, choiceCount - 1, parameter->getIndex());
-            const int nextIndex = (currentIndex + delta + choiceCount) % choiceCount;
-            commitActualValue (*parameter, static_cast<float> (nextIndex));
-        }
-    };
-
-    auto setChoiceParameter = [rangedParameter, commitActualValue] (const juce::String& paramId, int choiceIndex)
-    {
-        if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (rangedParameter (paramId)))
-        {
-            const int choiceCount = parameter->choices.size();
-            if (choiceCount <= 0)
-                return;
-
-            commitActualValue (*parameter, static_cast<float> (juce::jlimit (0, choiceCount - 1, choiceIndex)));
-        }
-    };
-
-    auto nudgeParameter = [rangedParameter, commitActualValue] (const juce::String& paramId, float delta)
-    {
-        if (auto* parameter = rangedParameter (paramId))
-        {
-            const auto range = parameter->getNormalisableRange();
-            const auto currentValue = parameter->convertFrom0to1 (parameter->getValue());
-            const auto nextValue = range.snapToLegalValue (juce::jlimit (range.start, range.end, currentValue + delta));
-            commitActualValue (*parameter, nextValue);
-        }
-    };
-
-    auto toggleBoolParameter = [rangedParameter, commitActualValue] (const juce::String& paramId)
-    {
-        if (auto* parameter = dynamic_cast<juce::AudioParameterBool*> (rangedParameter (paramId)))
-        {
-            const bool nextState = ! parameter->get();
-            commitActualValue (*parameter, nextState ? 1.0f : 0.0f);
-            return nextState;
-        }
-
-        if (auto* parameter = rangedParameter (paramId))
-        {
-            const bool nextState = parameter->getValue() < 0.5f;
-            commitActualValue (*parameter, nextState ? 1.0f : 0.0f);
-            return nextState;
-        }
-
-        return false;
-    };
-
-    auto flashMomentary = [] (LedToggleButton* button)
-    {
-        if (button == nullptr)
-            return;
-
-        button->setToggleState (true, juce::dontSendNotification);
-        juce::Component::SafePointer<LedToggleButton> safeButton (button);
-        juce::Timer::callAfterDelay (140, [safeButton]
-        {
-            if (safeButton != nullptr)
-                safeButton->setToggleState (false, juce::dontSendNotification);
-        });
-    };
-
-    auto bindMomentaryAction = [this, flashMomentary] (const juce::String& key, std::function<void()> action)
-    {
-        if (auto* button = findVirusPanelButton (key))
-        {
-            button->onClick = [button, flashMomentary, action = std::move (action)]
-            {
-                if (action != nullptr)
-                    action();
-                flashMomentary (button);
-            };
-        }
-    };
-
-    auto bindShiftAwareMomentaryAction = [this, flashMomentary] (const juce::String& key,
-                                                                 std::function<void()> primaryAction,
-                                                                 std::function<void()> shiftedAction)
-    {
-        if (auto* button = findVirusPanelButton (key))
-        {
-            button->onClick = [this, button, flashMomentary,
-                               primaryAction = std::move (primaryAction),
-                               shiftedAction = std::move (shiftedAction)]
-            {
-                if (virusShiftMode && shiftedAction != nullptr)
-                    shiftedAction();
-                else if (primaryAction != nullptr)
-                    primaryAction();
-
-                flashMomentary (button);
-            };
-        }
-    };
-
-    auto setIndicatorOnly = [this] (const juce::String& key)
-    {
-        if (auto* button = findVirusPanelButton (key))
-        {
-            button->setVirusIndicatorOnly (true);
-            button->setInterceptsMouseClicks (false, false);
-            button->setWantsKeyboardFocus (false);
-            button->setTooltip ({});
-        }
-    };
-
-    auto setTopLedVisible = [this] (const juce::String& key)
-    {
-        if (auto* button = findVirusPanelButton (key))
-            button->setVirusTopLedVisible (true);
-    };
-
-    auto setShiftMode = [this] (bool enabled, const juce::String& detail = {})
-    {
-        virusShiftMode = enabled;
-        refreshVirusShiftAwareKnobBindings();
-        refreshVirusValueKnobBindings();
-        syncVirusPanelButtons();
-        showVirusOsdMessage ("SHIFT",
-                             enabled ? "ON" : "OFF",
-                             detail.isNotEmpty() ? detail
-                                                 : (enabled ? "Secondary red legends active"
-                                                            : "Primary functions active"),
-                             false,
-                             2000.0);
-        repaint();
-    };
-
-    auto selectMatrixSlot = [this] (int index)
-    {
-        clearVirusLfoMenu();
-        virusMatrixSlotIndex = juce::jlimit (0, 5, index);
-        virusActiveMatrixMenu = virusMatrixSlotIndex;
-        refreshVirusValueKnobBindings();
-        syncVirusPanelButtons();
-        refreshVirusMatrixMenuOsd();
-    };
-
-    auto selectModulator = [this] (int index)
-    {
-        virusActiveMatrixMenu = -1;
-        virusModulatorIndex = juce::jlimit (0, 2, index);
-        updateVirusModulatorBindings();
-        syncVirusPanelButtons();
-        showVirusOsdMessage ("MODULATOR", "LFO " + juce::String (virusModulatorIndex + 1), "Selected");
-        repaint();
-    };
-
-    auto focusOrCycleModulator = [this, selectModulator] (int index)
-    {
-        const auto clampedIndex = juce::jlimit (0, 2, index);
-        if (virusModulatorIndex != clampedIndex)
-            selectModulator (clampedIndex);
-
-        else
-        {
-            if (auto* destinationParam = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter (virusLfoDestinationParamId (clampedIndex))))
-            {
-                const auto nextDestination = (destinationParam->getIndex() + 1) % destinationParam->choices.size();
-                setParameterActualValue (audioProcessor.apvts,
-                                         virusLfoDestinationParamId (clampedIndex),
-                                         static_cast<float> (nextDestination));
-            }
-            syncVirusPanelButtons();
-        }
-
-        virusActiveLfoMenu = clampedIndex;
-        refreshVirusValueKnobBindings();
-        refreshVirusLfoMenuOsd();
-        repaint();
-    };
-
-    auto selectOscillator = [this] (int index)
-    {
-        const bool keepOscMenuOpen = virusActiveOscMenu >= 0;
-        clearVirusLfoMenu();
-        virusOscillatorIndex = juce::jlimit (0, 2, index);
-        updateVirusOscillatorBindings();
-        syncVirusPanelButtons();
-        if (keepOscMenuOpen)
-        {
-            virusActiveOscMenu = virusOscillatorIndex;
-            refreshVirusValueKnobBindings();
-            refreshVirusOscMenuOsd();
+            section.add ("PADMOTION","Drift");section.add ("PADBODY","Sub body");section.add ("PADAIR","Air");
         }
         else
         {
-            showVirusOsdMessage ("OSCILLATOR", "OSC " + juce::String (virusOscillatorIndex + 1), "Edit focus");
+            section.add ("CUTOFF","Cutoff");section.add ("RESONANCE","Resonance");section.add ("FILTERENVAMOUNT","Env amount");
         }
-        repaint();
-    };
-
-    auto selectUpperFxTarget = [this] (int index)
-    {
-        const bool keepFxMenuOpen = virusActiveFxMenu == 0;
-        clearVirusLfoMenu();
-        virusUpperFxLegendIndex = juce::jlimit (0, 4, index);
-        refreshVirusShiftAwareKnobBindings();
-        syncVirusPanelButtons();
-        if (keepFxMenuOpen)
+        auto& gate=movement.group ("Rhythm gate");
+        gate.add ("RHYTHMGATE_RATE","Rate");gate.add ("RHYTHMGATE_DEPTH","Depth");
+        if (!acoustic || name=="Sampler")
         {
-            virusActiveFxMenu = 0;
-            refreshVirusValueKnobBindings();
-            refreshVirusFxMenuOsd (false);
+            auto& layers=page ("Voices");
+            layers.row (1);
+            auto& osc=layers.group ("Second oscillator");
+            osc.add ("OSC2TYPE","Waveform",1.4f);osc.add ("OSC2SEMITONE","Semitone");osc.add ("OSC2DETUNE","Detune");osc.add ("OSC2MIX","Mix");
+            layers.row (1);
+            auto& mix=layers.group ("Voice mix");
+            mix.add ("UNISON","Unison");mix.add ("DETUNE","Spread");mix.add ("SUBOSCLEVEL","Sub");mix.add ("NOISELEVEL","Noise");
+            mix.add ("RINGMOD","Ring mod");mix.add ("FMAMOUNT","FM");mix.add ("OSCGATE","Gate");
         }
-        else
-        {
-            showVirusOsdMessage ("UPPER FX",
-                                 kVirusUpperFxLabels[static_cast<size_t> (virusUpperFxLegendIndex)],
-                                 "SELECT cycles focus   EDIT opens page");
-        }
-    };
-
-    auto selectLowerFxTarget = [this, setChoiceParameter] (int index)
-    {
-        const bool keepFxMenuOpen = virusActiveFxMenu == 1;
-        clearVirusLfoMenu();
-        virusLowerFxLegendIndex = juce::jlimit (0, 4, index);
-        switch (virusLowerFxLegendIndex)
-        {
-            case 0: setChoiceParameter ("FXTYPE", 1); break;
-            case 1: setChoiceParameter ("FXTYPE", 2); break;
-            case 2: setChoiceParameter ("FXTYPE", 3); break;
-            case 3: setChoiceParameter ("FXTYPE", 4); break;
-            case 4: setChoiceParameter ("FXTYPE", 5); break;
-            default: break;
-        }
-        syncVirusPanelButtons();
-        if (keepFxMenuOpen)
-        {
-            virusActiveFxMenu = 1;
-            refreshVirusValueKnobBindings();
-            refreshVirusFxMenuOsd (true);
-        }
-        else
-        {
-            showVirusOsdMessage ("LOWER FX",
-                                 kVirusLowerFxLabels[static_cast<size_t> (virusLowerFxLegendIndex)],
-                                 "SELECT cycles focus   EDIT opens page");
-        }
-    };
-
-    auto selectPanelMode = [this] (int index)
-    {
-        clearVirusLfoMenu();
-        virusPanelModeIndex = juce::jlimit (0, 2, index);
-        syncVirusPanelButtons();
-    };
-
-    auto openOscMenu = [this]
-    {
-        clearVirusLfoMenu();
-        virusActiveOscMenu = juce::jlimit (0, 2, virusOscillatorIndex);
-        refreshVirusValueKnobBindings();
-        refreshVirusOscMenuOsd();
-        repaint();
-    };
-
-    auto openFilterMenu = [this]
-    {
-        const auto nextPage = virusActiveFilterMenu >= 0 ? (virusActiveFilterMenu + 1) % 3
-                                                         : juce::jlimit (0, 1, virusFilterEditIndex);
-        clearVirusLfoMenu();
-        virusActiveFilterMenu = nextPage;
-        refreshVirusValueKnobBindings();
-        syncVirusPanelButtons();
-        refreshVirusFilterMenuOsd();
-        repaint();
-    };
-
-    auto openFxMenu = [this] (bool lowerSection)
-    {
-        clearVirusLfoMenu();
-        virusActiveFxMenu = lowerSection ? 1 : 0;
-        refreshVirusValueKnobBindings();
-        refreshVirusFxMenuOsd (lowerSection);
-        repaint();
-    };
-
-    auto openArpMenu = [this]
-    {
-        const auto nextPage = virusActiveArpMenu ? (virusArpPageIndex + 1) % 3 : 0;
-        clearVirusLfoMenu();
-        virusActiveArpMenu = true;
-        virusArpPageIndex = nextPage;
-        refreshVirusValueKnobBindings();
-        refreshVirusArpMenuOsd();
-        repaint();
-    };
-
-    auto openSearchPage = [this]
-    {
-        clearVirusLfoMenu();
-        virusActivePresetMenu = true;
-        refreshVirusValueKnobBindings();
-        refreshVirusPresetOsd();
-        repaint();
-    };
-
-    auto auditionCurrentPreset = [this]
-    {
-        audioProcessor.auditionPresetNote();
-        showVirusOsdMessage ("AUDITION",
-                             audioProcessor.getProgramName (audioProcessor.getCurrentProgram()),
-                             "SHIFT+SEARCH   Preview note C4",
-                             false,
-                             1800.0);
-    };
-
-    auto showShiftHelp = [this]
-    {
-        showVirusOsdMessage ("HELP",
-                             "SHIFT+ARP HOLD   SHIFT+MONO PANIC   SHIFT+STORE RANDOM",
-                             "SHIFT+EDIT MULTI EDIT   SHIFT+CONFIG REMOTE   SHIFT+SEARCH AUDITION",
-                             true,
-                             6000.0);
-    };
-
-    auto randomPreset = [rangedParameter, commitActualValue, this]
-    {
-        if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (rangedParameter ("PRESET")))
-        {
-            const int choiceCount = parameter->choices.size();
-            if (choiceCount <= 0)
-                return;
-
-            int nextIndex = juce::Random::getSystemRandom().nextInt (choiceCount);
-            if (choiceCount > 1 && nextIndex == parameter->getIndex())
-                nextIndex = (nextIndex + 1) % choiceCount;
-
-            commitActualValue (*parameter, static_cast<float> (nextIndex));
-            showVirusOsdMessage ("RANDOM PATCH",
-                                 parameter->choices[nextIndex],
-                                 "SHIFT+STORE",
-                                 false,
-                                 2400.0);
-        }
-    };
-
-    auto openMultiEdit = [this, selectPanelMode]
-    {
-        clearVirusLfoMenu();
-        selectPanelMode (1);
-        showVirusOsdMessage ("MULTI EDIT",
-                             "Panel focus: MULTI",
-                             "SHIFT+EDIT",
-                             true,
-                             3000.0);
-    };
-
-    auto openRemotePage = [this]
-    {
-        showVirusOsdMessage ("REMOTE",
-                             "Not yet modelled",
-                             "SHIFT+CONFIG",
-                             true,
-                             2600.0);
-    };
-
-    auto selectedOscillatorWaveParamId = [this] () -> juce::String
-    {
-        switch (virusOscillatorIndex)
-        {
-            case 1: return "OSC2TYPE";
-            case 2: return "OSC3TYPE";
-            default: return "OSCTYPE";
-        }
-    };
-
-    auto selectedOscillatorSemitoneParamId = [this] () -> juce::String
-    {
-        switch (virusOscillatorIndex)
-        {
-            case 1: return "OSC2SEMITONE";
-            case 2: return "OSC3SEMITONE";
-            default: return "OSC1SEMITONE";
-        }
-    };
-
-    auto selectedDepthParamId = [this] () -> juce::String
-    {
-        return virusLfoAmountParamId (virusModulatorIndex);
-    };
-
-    auto selectedModulatorShapeParamId = [this] () -> juce::String { return virusLfoShapeParamId (virusModulatorIndex); };
-
-    auto selectedModulatorEnvModeParamId = [this] () -> juce::String { return virusLfoEnvModeParamId (virusModulatorIndex); };
-
-    auto stepSelectedShape = [this, stepChoiceParameter, selectedModulatorShapeParamId]
-    {
-        stepChoiceParameter (selectedModulatorShapeParamId(), 1);
-        virusActiveLfoMenu = juce::jlimit (0, 2, virusModulatorIndex);
-        refreshVirusValueKnobBindings();
-        syncVirusPanelButtons();
-        refreshVirusLfoMenuOsd();
-        repaint();
-    };
-
-    auto stepPreset = [this, stepChoiceParameter] (int delta)
-    {
-        clearVirusLfoMenu();
-        virusActivePresetMenu = true;
-        virusPresetNavigationGuardUntilMs = juce::Time::getMillisecondCounterHiRes() + 350.0;
-        stepChoiceParameter ("PRESET", delta);
-        refreshVirusValueKnobBindings();
-        refreshVirusPresetOsd();
-    };
-
-    auto stepActiveFilterSlope = [this, stepChoiceParameter]
-    {
-        stepChoiceParameter (virusFilterEditIndex == 1 ? "FILTER2SLOPE" : "FILTERSLOPE", 1);
-    };
-
-    auto toggleActiveFilterFocus = [this]
-    {
-        const bool keepFilterMenuOpen = virusActiveFilterMenu >= 0;
-        clearVirusLfoMenu();
-        virusFilterEditIndex = 1 - virusFilterEditIndex;
-        syncVirusPanelButtons();
-        if (keepFilterMenuOpen)
-        {
-            virusActiveFilterMenu = virusFilterEditIndex;
-            refreshVirusValueKnobBindings();
-            refreshVirusFilterMenuOsd();
-        }
-    };
-
-    auto adjustUpperFxTarget = [this, nudgeParameter] (float direction)
-    {
-        switch (virusUpperFxLegendIndex)
-        {
-            case 0: nudgeParameter ("DELAYSEND", direction * 0.08f); break;
-            case 1: nudgeParameter ("REVERBMIX", direction * 0.08f); break;
-            case 2: nudgeParameter ("CUTOFF2", direction * 250.0f); break;
-            case 3: nudgeParameter ("FILTERBALANCE", direction * 0.08f); break;
-            default: nudgeParameter ("CUTOFF", direction * 250.0f); break;
-        }
-    };
-
-    if (auto* button = findVirusPanelButton ("osc3On"))
-        buttonAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (audioProcessor.apvts, "OSC3ENABLE", *button));
-    if (auto* button = findVirusPanelButton ("syncPanel"))
-        buttonAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (audioProcessor.apvts, "SYNCENABLE", *button));
-    if (auto* button = findVirusPanelButton ("fmMode"))
-        buttonAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (audioProcessor.apvts, "FMENABLE", *button));
-    bindMomentaryAction ("arpEdit", [openArpMenu] { openArpMenu(); });
-    if (auto* button = findVirusPanelButton ("arpOn"))
-    {
-        button->setClickingTogglesState (false);
-        button->onClick = [this, toggleBoolParameter]
-        {
-            if (virusShiftMode)
-            {
-                const bool enabled = audioProcessor.toggleArpHold();
-                syncVirusPanelButtons();
-                showVirusOsdMessage ("ARP HOLD",
-                                     enabled ? "ON" : "OFF",
-                                     enabled ? "SHIFT+ARP ON   Latch held notes while arp runs"
-                                             : "SHIFT+ARP ON   Release held arp notes",
-                                     false,
-                                     2200.0);
-            }
-            else
-            {
-                toggleBoolParameter ("ARPENABLE");
-                syncVirusPanelButtons();
-            }
-
-            repaint();
-        };
     }
 
-    if (auto* button = findVirusPanelButton ("mono"))
+    struct Macro { String id, title, hint; int midi = -1; };
+    std::vector<Macro> macros() const
     {
-        button->setClickingTogglesState (false);
-        button->onClick = [this, toggleBoolParameter]
-        {
-            if (virusShiftMode)
-            {
-                audioProcessor.panicAllNotes();
-                showVirusOsdMessage ("PANIC",
-                                     "ALL NOTES OFF",
-                                     "SHIFT+MONO",
-                                     false,
-                                     1800.0);
-            }
-            else
-            {
-                toggleBoolParameter ("MONOENABLE");
-                syncVirusPanelButtons();
-            }
-
-            repaint();
-        };
-    }
-
-    bindMomentaryAction ("matrixDest", [this]
-    {
-        virusMatrixTargetIndex = (virusMatrixTargetIndex + 1) % 3;
-        virusActiveMatrixMenu = virusMatrixSlotIndex;
-        refreshVirusValueKnobBindings();
-        syncVirusPanelButtons();
-        refreshVirusMatrixMenuOsd();
-        repaint();
-    });
-    bindMomentaryAction ("matrixSource", [this]
-    {
-        if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter (virusMatrixSourceParamId (virusMatrixSlotIndex))))
-        {
-            const auto nextSource = (parameter->getIndex() + 1) % parameter->choices.size();
-            setParameterActualValue (audioProcessor.apvts, virusMatrixSourceParamId (virusMatrixSlotIndex), static_cast<float> (nextSource));
-        }
-        virusActiveMatrixMenu = virusMatrixSlotIndex;
-        refreshVirusValueKnobBindings();
-        syncVirusPanelButtons();
-        refreshVirusMatrixMenuOsd();
-        repaint();
-    });
-    bindMomentaryAction ("matrixSelect", [this, selectMatrixSlot] { selectMatrixSlot ((virusMatrixSlotIndex + 1) % 6); });
-    bindMomentaryAction ("modEdit", [this, selectModulator] { selectModulator ((virusModulatorIndex + 1) % 3); });
-    if (auto* button = findVirusPanelButton ("modEnvMode"))
-    {
-        button->onClick = [this, rangedParameter, selectedModulatorEnvModeParamId]
-        {
-            if (auto* parameter = rangedParameter (selectedModulatorEnvModeParamId()))
-            {
-                const bool nextState = ! (parameter->getValue() >= 0.5f);
-                parameter->beginChangeGesture();
-                parameter->setValueNotifyingHost (nextState ? 1.0f : 0.0f);
-                parameter->endChangeGesture();
-            }
-
-            virusActiveLfoMenu = juce::jlimit (0, 2, virusModulatorIndex);
-            updateVirusModulatorBindings();
-            refreshVirusValueKnobBindings();
-            syncVirusPanelButtons();
-            refreshVirusLfoMenuOsd();
-            repaint();
-        };
-    }
-    bindMomentaryAction ("modShape", [stepSelectedShape] { stepSelectedShape(); });
-    if (auto* button = findVirusPanelButton ("modSelect"))
-        button->onClick = [focusOrCycleModulator] { focusOrCycleModulator (0); };
-    if (auto* button = findVirusPanelButton ("modAssign"))
-        button->onClick = [focusOrCycleModulator] { focusOrCycleModulator (1); };
-    if (auto* button = findVirusPanelButton ("modSelectRight"))
-        button->onClick = [focusOrCycleModulator] { focusOrCycleModulator (2); };
-    bindMomentaryAction ("oscSelect", [this, selectOscillator] { selectOscillator ((virusOscillatorIndex + 1) % 3); });
-    bindMomentaryAction ("oscEdit", [openOscMenu] { openOscMenu(); });
-    bindMomentaryAction ("fxSelectA", [this, selectUpperFxTarget] { selectUpperFxTarget ((virusUpperFxLegendIndex + 1) % 5); });
-    bindMomentaryAction ("fxEditA", [openFxMenu] { openFxMenu (false); });
-    bindMomentaryAction ("fxSelectB", [this, selectLowerFxTarget] { selectLowerFxTarget ((virusLowerFxLegendIndex + 1) % 5); });
-    bindMomentaryAction ("fxEditB", [openFxMenu] { openFxMenu (true); });
-    bindMomentaryAction ("transposeDown", [selectedOscillatorSemitoneParamId, nudgeParameter] { nudgeParameter (selectedOscillatorSemitoneParamId(), -12.0f); });
-    bindMomentaryAction ("transposeUp", [selectedOscillatorSemitoneParamId, nudgeParameter] { nudgeParameter (selectedOscillatorSemitoneParamId(), 12.0f); });
-    bindMomentaryAction ("displayExit", [stepPreset] { stepPreset (-1); });
-    bindMomentaryAction ("displayTap", [stepPreset] { stepPreset (1); });
-    bindShiftAwareMomentaryAction ("displayEdit",
-                                   [openOscMenu] { openOscMenu(); },
-                                   [openMultiEdit] { openMultiEdit(); });
-    bindShiftAwareMomentaryAction ("displayConfig",
-                                   [this]
-                                   {
-                                       clearVirusLfoMenu();
-                                       showVirusOsdMessage ("CONFIG",
-                                                            "Global configuration",
-                                                            "Primary function",
-                                                            true,
-                                                            2600.0);
-                                   },
-                                   [openRemotePage] { openRemotePage(); });
-    bindShiftAwareMomentaryAction ("displayStore",
-                                   [stepPreset] { stepPreset (-1); },
-                                   [randomPreset] { randomPreset(); });
-    bindShiftAwareMomentaryAction ("displayUndo",
-                                   [this]
-                                   {
-                                       clearVirusLfoMenu();
-                                       showVirusOsdMessage ("UNDO",
-                                                            "Previous edit / preset",
-                                                            "Primary function",
-                                                            false,
-                                                            2000.0);
-                                   },
-                                   [showShiftHelp] { showShiftHelp(); });
-    if (auto* button = findVirusPanelButton ("displayShift"))
-    {
-        button->onClick = [this, button, setShiftMode]
-        {
-            setShiftMode (button->getToggleState());
-        };
-    }
-    bindShiftAwareMomentaryAction ("displaySearch",
-                                   [openSearchPage] { openSearchPage(); },
-                                   [auditionCurrentPreset] { auditionCurrentPreset(); });
-    bindMomentaryAction ("parameters", [this, selectPanelMode] { selectPanelMode ((virusPanelModeIndex + 2) % 3); });
-    bindMomentaryAction ("parametersNext", [this, selectPanelMode] { selectPanelMode ((virusPanelModeIndex + 1) % 3); });
-    bindMomentaryAction ("valueProgram", [stepPreset] { stepPreset (-1); });
-    bindMomentaryAction ("valueProgramNext", [stepPreset] { stepPreset (1); });
-    bindMomentaryAction ("filterEdit", [openFilterMenu] { openFilterMenu(); });
-    bindMomentaryAction ("filterMode", [this, stepChoiceParameter]
-    {
-        const bool keepFilterMenuOpen = virusActiveFilterMenu >= 0;
-        clearVirusLfoMenu();
-        virusFilterEditIndex = 1;
-        stepChoiceParameter ("FILTER2TYPE", 1);
-        syncVirusPanelButtons();
-        if (keepFilterMenuOpen)
-        {
-            virusActiveFilterMenu = 1;
-            refreshVirusValueKnobBindings();
-            refreshVirusFilterMenuOsd();
-        }
-    });
-
-    const std::array<const char*, 6> matrixSlotKeys { "matrixSlot1", "matrixSlot2", "matrixSlot3", "matrixSlot4", "matrixSlot5", "matrixSlot6" };
-    for (const auto* key : matrixSlotKeys)
-        setIndicatorOnly (key);
-
-    const std::array<const char*, 3> modKeys { "modLfo1", "modLfo2", "modLfo3" };
-    for (const auto* key : modKeys)
-        setIndicatorOnly (key);
-
-    const std::array<const char*, 3> oscKeys { "oscLed1", "oscLed2", "oscLed3" };
-    for (const auto* key : oscKeys)
-        setIndicatorOnly (key);
-
-    const std::array<const char*, 5> upperFxKeys { "fxDelay", "fxReverb", "fxLowEq", "fxMidEq", "fxHighEq" };
-    for (const auto* key : upperFxKeys)
-        setIndicatorOnly (key);
-
-    const std::array<const char*, 5> lowerFxKeys { "fxDistortion", "fxCharacter", "fxChorus", "fxPhaser", "fxOthers" };
-    for (const auto* key : lowerFxKeys)
-        setIndicatorOnly (key);
-
-    const std::array<const char*, 8> filterModeKeys {
-        "filter1ModeLp", "filter1ModeHp", "filter1ModeBp", "filter1ModeBs",
-        "filter2ModeLp", "filter2ModeHp", "filter2ModeBp", "filter2ModeBs"
-    };
-    for (const auto* key : filterModeKeys)
-        setIndicatorOnly (key);
-
-    const std::array<const char*, 2> filterActiveKeys { "filter1ActiveLed", "filter2ActiveLed" };
-    for (const auto* key : filterActiveKeys)
-        setIndicatorOnly (key);
-
-    const std::array<const char*, 15> topLedButtons {
-        "arpEdit", "arpOn",
-        "modEdit", "modEnvMode", "modShape",
-        "oscSelect", "oscEdit", "osc3On",
-        "mono", "syncPanel",
-        "displayEdit", "displayConfig", "displayShift",
-        "transposeDown", "transposeUp"
-    };
-    for (const auto* key : topLedButtons)
-        setTopLedVisible (key);
-
-    const std::array<const char*, 2> panelModeKeys { "multi", "single" };
-    for (int index = 0; index < static_cast<int> (panelModeKeys.size()); ++index)
-        if (auto* button = findVirusPanelButton (panelModeKeys[static_cast<size_t> (index)]))
-            button->onClick = [selectPanelMode, index] { selectPanelMode (index + 1); };
-
-    bindMomentaryAction ("partLeft", [stepPreset] { stepPreset (-1); });
-    bindMomentaryAction ("part", [stepPreset] { stepPreset (1); });
-
-    if (auto* button = findVirusPanelButton ("filter1Focus"))
-    {
-        button->onClick = [this, stepChoiceParameter]
-        {
-            const bool keepFilterMenuOpen = virusActiveFilterMenu >= 0;
-            clearVirusLfoMenu();
-            virusFilterEditIndex = 0;
-            stepChoiceParameter ("FILTERTYPE", 1);
-            syncVirusPanelButtons();
-            if (keepFilterMenuOpen)
-            {
-                virusActiveFilterMenu = 0;
-                refreshVirusValueKnobBindings();
-                refreshVirusFilterMenuOsd();
-            }
-        };
-    }
-
-    if (auto* button = findVirusPanelButton ("filter2Focus"))
-    {
-        button->onClick = [this, button, rangedParameter]
-        {
-            const bool keepFilterMenuOpen = virusActiveFilterMenu >= 0;
-            clearVirusLfoMenu();
-            virusFilterEditIndex = 0;
-            if (auto* parameter = rangedParameter ("FILTER1ENABLE"))
-            {
-                parameter->beginChangeGesture();
-                parameter->setValueNotifyingHost (button->getToggleState() ? 1.0f : 0.0f);
-                parameter->endChangeGesture();
-            }
-            syncVirusPanelButtons();
-            if (keepFilterMenuOpen)
-            {
-                virusActiveFilterMenu = 0;
-                refreshVirusValueKnobBindings();
-                refreshVirusFilterMenuOsd();
-            }
-        };
-    }
-
-    if (auto* button = findVirusPanelButton ("filterSelect"))
-    {
-        button->onClick = [this, button, rangedParameter]
-        {
-            const bool keepFilterMenuOpen = virusActiveFilterMenu >= 0;
-            clearVirusLfoMenu();
-            virusFilterEditIndex = 1;
-            if (auto* parameter = rangedParameter ("FILTER2ENABLE"))
-            {
-                parameter->beginChangeGesture();
-                parameter->setValueNotifyingHost (button->getToggleState() ? 1.0f : 0.0f);
-                parameter->endChangeGesture();
-            }
-            syncVirusPanelButtons();
-            if (keepFilterMenuOpen)
-            {
-                virusActiveFilterMenu = 1;
-                refreshVirusValueKnobBindings();
-                refreshVirusFilterMenuOsd();
-            }
-        };
-    }
-
-    updateVirusModulatorBindings();
-    refreshVirusShiftAwareKnobBindings();
-    refreshVirusValueKnobBindings();
-    syncVirusPanelButtons();
-}
-
-AdvancedVSTiAudioProcessorEditor::Theme AdvancedVSTiAudioProcessorEditor::buildTheme() const
-{
-    const auto name = normalizedPluginName (audioProcessor);
-
-    if (name.contains ("vec1"))
-    {
-        Theme padMachine {
-            "AI VEC1 Drum Pads",
-            "One pad per VEC1 folder with hardware-style triggering and per-pad sample stepping.",
-            juce::Colour::fromRGB (241, 101, 63), juce::Colour::fromRGB (255, 187, 122),
-            juce::Colour::fromRGB (14, 16, 18), juce::Colour::fromRGB (28, 31, 35), juce::Colour::fromRGB (78, 86, 95),
-            juce::Colour::fromRGB (236, 235, 228), juce::Colour::fromRGB (170, 177, 186)
-        };
-        padMachine.faceplate = juce::Colour::fromRGB (23, 26, 31);
-        padMachine.trim = juce::Colour::fromRGB (85, 93, 101);
-        padMachine.legend = juce::Colour::fromRGB (245, 185, 118);
-        padMachine.knobBody = juce::Colour::fromRGB (41, 44, 49);
-        padMachine.knobCap = juce::Colour::fromRGB (215, 213, 206);
-        padMachine.vecPadMachine = true;
-        return padMachine;
-    }
-
-    if (name.contains ("graphic eq"))
-        return { "AI Graphic EQ", "Fixed-band tone shaping with switchable 3, 6, 12, 24, and 48 band layouts plus live input and output spectrum feedback.",
-                 juce::Colour::fromRGB (138, 224, 255), juce::Colour::fromRGB (56, 142, 189),
-                 juce::Colour::fromRGB (13, 18, 23), juce::Colour::fromRGB (21, 29, 37), juce::Colour::fromRGB (48, 82, 110),
-                 juce::Colours::white, juce::Colour::fromRGB (191, 211, 226) };
-
-    if (name.contains ("parametric eq"))
-        return { "AI Parametric EQ", "Bell-focused precision EQ with 3, 5, or 7 active bands, adjustable frequency and Q, and live before/after analysis.",
-                 juce::Colour::fromRGB (164, 237, 168), juce::Colour::fromRGB (71, 154, 76),
-                 juce::Colour::fromRGB (14, 20, 17), juce::Colour::fromRGB (22, 31, 26), juce::Colour::fromRGB (52, 96, 66),
-                 juce::Colours::white, juce::Colour::fromRGB (193, 221, 198) };
-
-    if (name.contains ("delay"))
-        return { "AI Delay", "Stereo native delay with tone-shaped feedback, crossfeed width, and mix staging for inserts and throws.",
-                 juce::Colour::fromRGB (117, 214, 220), juce::Colour::fromRGB (55, 146, 154),
-                 juce::Colour::fromRGB (14, 20, 22), juce::Colour::fromRGB (21, 31, 34), juce::Colour::fromRGB (53, 97, 100),
-                 juce::Colours::white, juce::Colour::fromRGB (188, 216, 218) };
-
-    if (name.contains ("reverb"))
-        return { "AI Reverb", "Native hall and room space with longer tails, damping control, and stereo width tuned for mix use.",
-                 juce::Colour::fromRGB (140, 194, 255), juce::Colour::fromRGB (72, 121, 182),
-                 juce::Colour::fromRGB (15, 19, 25), juce::Colour::fromRGB (23, 30, 39), juce::Colour::fromRGB (50, 79, 109),
-                 juce::Colours::white, juce::Colour::fromRGB (193, 210, 230) };
-
-    if (name.contains ("chorus"))
-        return { "AI Chorus", "Wide modulation for synths, vocals, and guitars with macro controls for rate, depth, color, and spread.",
-                 juce::Colour::fromRGB (132, 229, 188), juce::Colour::fromRGB (46, 149, 108),
-                 juce::Colour::fromRGB (14, 22, 20), juce::Colour::fromRGB (22, 33, 31), juce::Colour::fromRGB (47, 98, 80),
-                 juce::Colours::white, juce::Colour::fromRGB (190, 222, 208) };
-
-    if (name.contains ("flanger"))
-        return { "AI Flanger", "Jet sweeps and metallic combing with wider stereo movement and enough feedback for obvious motion.",
-                 juce::Colour::fromRGB (244, 181, 102), juce::Colour::fromRGB (181, 108, 38),
-                 juce::Colour::fromRGB (22, 18, 16), juce::Colour::fromRGB (33, 27, 22), juce::Colour::fromRGB (102, 68, 40),
-                 juce::Colours::white, juce::Colour::fromRGB (224, 205, 183) };
-
-    if (name.contains ("phaser"))
-        return { "AI Phaser", "Notch-swept stereo phase with enough rate, depth, and spread range for subtle shimmer or obvious swirl.",
-                 juce::Colour::fromRGB (190, 223, 127), juce::Colour::fromRGB (116, 154, 57),
-                 juce::Colour::fromRGB (18, 22, 16), juce::Colour::fromRGB (27, 33, 23), juce::Colour::fromRGB (73, 102, 44),
-                 juce::Colours::white, juce::Colour::fromRGB (208, 221, 188) };
-
-    if (name.contains ("overdrive"))
-        return { "AI Overdrive", "Softer front-end drive with mix staging and tone shaping for pushes that stay musical.",
-                 juce::Colour::fromRGB (255, 171, 85), juce::Colour::fromRGB (199, 110, 34),
-                 juce::Colour::fromRGB (22, 18, 16), juce::Colour::fromRGB (34, 27, 22), juce::Colour::fromRGB (109, 68, 34),
-                 juce::Colours::white, juce::Colour::fromRGB (225, 202, 175) };
-
-    if (name.contains ("distortion"))
-        return { "AI Distortion", "Harder native clip, fold, and drive modes aimed at modern synths, drums, and aggressive guitar tracks.",
-                 juce::Colour::fromRGB (255, 118, 106), juce::Colour::fromRGB (195, 67, 55),
-                 juce::Colour::fromRGB (24, 18, 18), juce::Colour::fromRGB (36, 24, 24), juce::Colour::fromRGB (110, 46, 44),
-                 juce::Colours::white, juce::Colour::fromRGB (225, 191, 190) };
-
-    if (name.contains ("compress"))
-        return { "AI Compressor", "Stereo glue compression with threshold, ratio, attack, release, makeup, and parallel blend.",
-                 juce::Colour::fromRGB (160, 198, 218), juce::Colour::fromRGB (76, 118, 143),
-                 juce::Colour::fromRGB (16, 20, 24), juce::Colour::fromRGB (24, 29, 35), juce::Colour::fromRGB (53, 81, 98),
-                 juce::Colours::white, juce::Colour::fromRGB (198, 211, 220) };
-
-    if (name.contains ("amp emulator"))
-        return { "AI Amp Emulator", "Native preamp, cabinet, and presence shaping for cleaner combo tones through crunch and stack weight.",
-                 juce::Colour::fromRGB (224, 183, 118), juce::Colour::fromRGB (155, 98, 42),
-                 juce::Colour::fromRGB (22, 18, 16), juce::Colour::fromRGB (34, 27, 22), juce::Colour::fromRGB (100, 68, 36),
-                 juce::Colours::white, juce::Colour::fromRGB (221, 204, 180) };
-
-    if (name.contains ("bit crusher"))
-        return { "AI Bit Crusher", "Sample-rate reduction and bit-depth decimation for lo-fi color, arcade grit, and broken-digital tone.",
-                 juce::Colour::fromRGB (120, 230, 170), juce::Colour::fromRGB (40, 150, 93),
-                 juce::Colour::fromRGB (13, 20, 17), juce::Colour::fromRGB (20, 31, 27), juce::Colour::fromRGB (42, 94, 72),
-                 juce::Colours::white, juce::Colour::fromRGB (187, 219, 201) };
-
-    if (name.contains ("rhythm gate"))
-        return { "AI Rhythm Gate", "Pattern-shaped chopping with rate, depth, floor, and stereo offset for pulsing movement and stutter beds.",
-                 juce::Colour::fromRGB (124, 216, 255), juce::Colour::fromRGB (42, 141, 189),
-                 juce::Colour::fromRGB (14, 19, 24), juce::Colour::fromRGB (22, 29, 36), juce::Colour::fromRGB (43, 80, 109),
-                 juce::Colours::white, juce::Colour::fromRGB (187, 208, 222) };
-
-    if (name.contains ("drum"))
-    {
-        Theme tribute {
-            "AI 909 Drum Machine",
-            "909-style punch, clap and hats on a brighter rhythm-composer tribute panel.",
-            juce::Colour::fromRGB (244, 126, 42), juce::Colour::fromRGB (255, 211, 167),
-            juce::Colour::fromRGB (234, 232, 225), juce::Colour::fromRGB (229, 227, 218), juce::Colour::fromRGB (83, 88, 86),
-            juce::Colour::fromRGB (38, 42, 43), juce::Colour::fromRGB (118, 120, 114)
-        };
-        tribute.faceplate = juce::Colour::fromRGB (239, 237, 229);
-        tribute.trim = juce::Colour::fromRGB (124, 128, 123);
-        tribute.legend = juce::Colour::fromRGB (237, 128, 34);
-        tribute.knobBody = juce::Colour::fromRGB (52, 54, 56);
-        tribute.knobCap = juce::Colour::fromRGB (80, 80, 77);
-        tribute.tribute909 = true;
-        return tribute;
-    }
-
-    if (name.contains ("bass guitar"))
-        return { "AI Bass Guitar", "Electric bass voicing with finger and pick-ready low-end controls and restrained stage-space FX.",
-                 juce::Colour::fromRGB (116, 212, 158), juce::Colour::fromRGB (38, 128, 92),
-                 juce::Colour::fromRGB (15, 19, 19), juce::Colour::fromRGB (21, 30, 29), juce::Colour::fromRGB (43, 85, 69),
-                 juce::Colours::white, juce::Colour::fromRGB (191, 214, 205) };
-
-    if (name.contains ("piano"))
-        return { "AI Piano", "Acoustic piano voicing with tighter transient shaping, body bloom, and mix-ready ambience.",
-                 juce::Colour::fromRGB (244, 206, 150), juce::Colour::fromRGB (176, 122, 64),
-                 juce::Colour::fromRGB (21, 18, 16), juce::Colour::fromRGB (31, 26, 22), juce::Colour::fromRGB (97, 67, 43),
-                 juce::Colours::white, juce::Colour::fromRGB (223, 207, 190) };
-
-    if (isAcousticStringsPluginName (name))
-        return { "AI Strings", "Acoustic section voicing with chamber width, bow bloom, and cinematic movement.",
-                 juce::Colour::fromRGB (228, 188, 144), juce::Colour::fromRGB (154, 96, 62),
-                 juce::Colour::fromRGB (23, 18, 18), juce::Colour::fromRGB (34, 27, 25), juce::Colour::fromRGB (100, 70, 56),
-                 juce::Colours::white, juce::Colour::fromRGB (222, 205, 194) };
-
-    if (name.contains ("violin"))
-        return { "AI Violin", "Solo-string articulation with bow bloom, vibrato motion, and a more expressive chamber palette.",
-                 juce::Colour::fromRGB (246, 195, 106), juce::Colour::fromRGB (194, 132, 38),
-                 juce::Colour::fromRGB (22, 18, 17), juce::Colour::fromRGB (31, 25, 22), juce::Colour::fromRGB (112, 80, 35),
-                 juce::Colours::white, juce::Colour::fromRGB (224, 208, 182) };
-
-    if (name.contains ("flute"))
-        return { "AI Flute", "Airy woodwind voicing with breath, shimmer, and a cleaner top-end control path.",
-                 juce::Colour::fromRGB (170, 232, 220), juce::Colour::fromRGB (70, 160, 144),
-                 juce::Colour::fromRGB (16, 22, 22), juce::Colour::fromRGB (22, 32, 31), juce::Colour::fromRGB (48, 102, 97),
-                 juce::Colours::white, juce::Colour::fromRGB (196, 220, 214) };
-
-    if (name.contains ("sax"))
-        return { "AI Saxophone", "Reed-forward brass-woodwind blend with focused grit, vibrato, and stage-ready presence.",
-                 juce::Colour::fromRGB (230, 177, 94), juce::Colour::fromRGB (176, 112, 38),
-                 juce::Colour::fromRGB (23, 20, 18), juce::Colour::fromRGB (33, 28, 24), juce::Colour::fromRGB (111, 76, 34),
-                 juce::Colours::white, juce::Colour::fromRGB (221, 205, 183) };
-
-    if (name.contains ("organ"))
-        return { "AI Organ", "Tonewheel and pipe-inspired voicing with drawbar-style weight and restrained room color.",
-                 juce::Colour::fromRGB (170, 216, 143), juce::Colour::fromRGB (98, 150, 68),
-                 juce::Colour::fromRGB (18, 22, 16), juce::Colour::fromRGB (25, 31, 23), juce::Colour::fromRGB (62, 99, 46),
-                 juce::Colours::white, juce::Colour::fromRGB (203, 219, 193) };
-
-    if (name.contains ("bass"))
-        return { "AI Bass Synth", "Sub bass, acid accents, and tied-note slides on a darker mono-bass panel.",
-                 juce::Colour::fromRGB (82, 231, 166), juce::Colour::fromRGB (24, 153, 111),
-                 juce::Colour::fromRGB (14, 18, 18), juce::Colour::fromRGB (18, 28, 27), juce::Colour::fromRGB (30, 87, 71),
-                 juce::Colours::white, juce::Colour::fromRGB (175, 212, 202) };
-
-    if (name.contains ("lead"))
-        return { "AI Lead Synth", "Brighter attack, extra edge, and a cleaner lead workflow with performance-focused knobs.",
-                 juce::Colour::fromRGB (255, 117, 124), juce::Colour::fromRGB (190, 62, 84),
-                 juce::Colour::fromRGB (19, 17, 22), juce::Colour::fromRGB (32, 23, 28), juce::Colour::fromRGB (92, 47, 60),
-                 juce::Colours::white, juce::Colour::fromRGB (214, 184, 192) };
-
-    if (name.contains ("pad"))
-        return { "AI Pad Synth", "Wider blooms, slower drift, and a softer ambient panel for beds and swells.",
-                 juce::Colour::fromRGB (128, 205, 255), juce::Colour::fromRGB (49, 132, 190),
-                 juce::Colour::fromRGB (16, 19, 24), juce::Colour::fromRGB (22, 28, 34), juce::Colour::fromRGB (42, 77, 101),
-                 juce::Colours::white, juce::Colour::fromRGB (184, 207, 222) };
-
-    if (name.contains ("pluck"))
-        return { "AI Pluck Synth", "Shorter decay, crisp bite, and a compact front panel tuned for rhythmic hooks.",
-                 juce::Colour::fromRGB (255, 184, 98), juce::Colour::fromRGB (204, 112, 38),
-                 juce::Colour::fromRGB (21, 18, 18), juce::Colour::fromRGB (34, 27, 22), juce::Colour::fromRGB (104, 66, 36),
-                 juce::Colours::white, juce::Colour::fromRGB (221, 199, 174) };
-
-    if (name.contains ("sampler"))
-        return { "AI Sampler", "Trim the playback window and shape the tone from a cleaner sample-first performance deck.",
-                 juce::Colour::fromRGB (191, 144, 255), juce::Colour::fromRGB (126, 84, 205),
-                 juce::Colour::fromRGB (16, 17, 24), juce::Colour::fromRGB (27, 23, 34), juce::Colour::fromRGB (78, 58, 114),
-                 juce::Colours::white, juce::Colour::fromRGB (205, 193, 228) };
-
-    Theme tribute {
-        "Virus Synth",
-        "Dual oscillators, dual filters, modulation, arp, and onboard FX in a darker flagship virtual-analog panel.",
-        juce::Colour::fromRGB (145, 179, 214), juce::Colour::fromRGB (78, 112, 150),
-        juce::Colour::fromRGB (8, 10, 14), juce::Colour::fromRGB (14, 18, 24), juce::Colour::fromRGB (58, 86, 112),
-        juce::Colour::fromRGB (235, 238, 244), juce::Colour::fromRGB (156, 168, 189)
-    };
-    tribute.faceplate = juce::Colour::fromRGB (18, 21, 26);
-    tribute.trim = juce::Colour::fromRGB (79, 96, 121);
-    tribute.legend = juce::Colour::fromRGB (176, 194, 219);
-    tribute.knobBody = juce::Colour::fromRGB (30, 33, 38);
-    tribute.knobCap = juce::Colour::fromRGB (226, 229, 234);
-    tribute.tributeVirus = true;
-    return tribute;
-}
-
-std::vector<AdvancedVSTiAudioProcessorEditor::ChoiceSpec> AdvancedVSTiAudioProcessorEditor::buildChoiceSpecs() const
-{
-    const auto name = normalizedPluginName (audioProcessor);
-    std::vector<ChoiceSpec> specs;
-    const auto parameterChoiceValues = [this] (const juce::String& paramId)
-    {
-        juce::StringArray values;
-        if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter (paramId)))
-            values = choice->choices;
-        return values;
-    };
-    auto addTimingChoices = [&specs, &parameterChoiceValues]
-    {
-        specs.push_back ({ "TIMEMODE", "Timing", "Free-rate or host-synced timing", parameterChoiceValues ("TIMEMODE"), {}, false, 0 });
-        specs.push_back ({ "TIMEDIV", "Division", "Straight, dotted, and triplet note values", parameterChoiceValues ("TIMEDIV"), {}, false, 0 });
-    };
-
-    if (name.contains ("vec1"))
-        return specs;
-
-    const auto presetNames = audioProcessor.presetNames();
-    if (presetNames.size() > 1)
-        specs.push_back ({ "PRESET", "Preset", isTributeVirus() ? "Performance memory" : "Classic bundled patch", presetNames, {}, false, 0 });
-
-    if (name.contains ("graphic eq"))
-    {
-        specs.push_back ({ "GRAPHICEQMODE", "Bands", "Choose fixed 3, 6, 12, 24, or 48 band spacing", parameterChoiceValues ("GRAPHICEQMODE"), {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("parametric eq"))
-    {
-        specs.push_back ({ "PARAMETRICEQMODE", "Bands", "Choose 3, 5, or 7 active bell bands", parameterChoiceValues ("PARAMETRICEQMODE"), {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("delay"))
-    {
-        specs.push_back ({ "TIMEMODE", "Timing", "Free-rate or host-synced timing", parameterChoiceValues ("TIMEMODE"), {}, false, 0 });
-        specs.push_back ({ "TIMEDIV", "L Div", "Left delay note value", parameterChoiceValues ("TIMEDIV"), {}, false, 0 });
-        specs.push_back ({ "DELAYDIVRIGHT", "R Div", "Right delay note value", parameterChoiceValues ("DELAYDIVRIGHT"), {}, false, 0 });
-        specs.push_back ({ "DELAYFILTERLEFT", "L Filter", "Left feedback filter type", parameterChoiceValues ("DELAYFILTERLEFT"), {}, false, 0 });
-        specs.push_back ({ "DELAYFILTERRIGHT", "R Filter", "Right feedback filter type", parameterChoiceValues ("DELAYFILTERRIGHT"), {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("overdrive") || name.contains ("distortion"))
-    {
-        specs.push_back ({ "SATURATIONTYPE", "Clip Mode", "Transfer curve", { "Soft", "Warm", "Drive", "Fold" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("amp emulator"))
-    {
-        specs.push_back ({ "AMPMODEL", "Amp Model", "Preamp / cabinet voice", { "Clean", "Crunch", "Stack", "Bass" }, {}, false, 0 });
-        specs.push_back ({ "SATURATIONTYPE", "Clip Mode", "Core saturation curve", { "Soft", "Warm", "Drive", "Fold" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("rhythm gate"))
-    {
-        addTimingChoices();
-        specs.push_back ({ "LFO3SHAPE", "Gate Shape", "Envelope contour", { "Sine", "Triangle", "Saw", "Noise", "Square" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("reverb")
-        || name.contains ("chorus")
-        || name.contains ("flanger")
-        || name.contains ("phaser"))
-    {
-        addTimingChoices();
-        return specs;
-    }
-
-    if (name.contains ("compress") || name.contains ("bit crusher"))
-        return specs;
-
-    if (isTributeVirus())
-    {
-        specs.push_back ({ "OSCTYPE", "Osc 1 Wave", "Primary waveform", { "Sine", "Saw", "Square", "Noise", "Sample", "HyperSaw", "WT Formant", "WT Complex", "WT Metal", "WT Vocal" }, { "SIN", "SAW", "SQR", "NOI", "SMP", "HYP", "WTF", "WTC", "WTM", "WTV" }, true, 5 });
-        specs.push_back ({ "OSC2TYPE", "Osc 2 Wave", "Secondary waveform", { "Sine", "Saw", "Square", "Noise", "Sample", "HyperSaw", "WT Formant", "WT Complex", "WT Metal", "WT Vocal" }, { "SIN", "SAW", "SQR", "NOI", "SMP", "HYP", "WTF", "WTC", "WTM", "WTV" }, true, 5 });
-        specs.push_back ({ "FILTERTYPE", "Filter 1 Mode", "Main response", { "LP", "BP", "HP", "Notch" }, { "LP", "BP", "HP", "NCH" }, true, 2 });
-        specs.push_back ({ "FILTERSLOPE", "Filter 1 Slope", "Roll-off steepness", { "12 dB", "16 dB", "24 dB" }, { "12", "16", "24" }, true, 3 });
-        specs.push_back ({ "FILTER2TYPE", "Filter 2 Mode", "Secondary response", { "LP", "BP", "HP", "Notch" }, { "LP", "BP", "HP", "NCH" }, true, 2 });
-        specs.push_back ({ "FILTER2SLOPE", "Filter 2 Slope", "Secondary roll-off", { "12 dB", "16 dB", "24 dB" }, { "12", "16", "24" }, true, 3 });
-        specs.push_back ({ "FXTYPE", "Effects", "Insert algorithm", { "Off", "Distortion", "Character", "Chorus", "Phaser", "Flanger", "Ring Mod", "Freq Shift" }, { "OFF", "DST", "CHR", "CHO", "PHA", "FLA", "RNG", "FSH" }, true, 3 });
-        specs.push_back ({ "LFO1SHAPE", "LFO 1 Shape", "Primary motion", { "Sine", "Triangle", "Saw", "Noise", "Square" }, { "SIN", "TRI", "SAW", "NOI", "SQR" }, true, 3 });
-        specs.push_back ({ "LFO2SHAPE", "LFO 2 Shape", "Secondary motion", { "Sine", "Triangle", "Saw", "Noise", "Square" }, { "SIN", "TRI", "SAW", "NOI", "SQR" }, true, 3 });
-        specs.push_back ({ "ARPMODE", "Arp Mode", "Pattern motion", { "Up", "Down", "UpDown", "Random", "As Played", "Chord" }, { "UP", "DWN", "ALT", "RND", "PLY", "CHD" }, true, 2 });
-        specs.push_back ({ "ARPPATTERN", "Arp Pattern", "Rhythmic preset pattern", { "Straight", "Offbeat", "Gallop", "Pulse", "Broken", "Triplet", "Stairs", "Wide" }, { "STR", "OFF", "GAL", "PLS", "BRK", "TRI", "STA", "WDE" }, true, 2 });
-        return specs;
-    }
-
-    if (name.contains ("piano"))
-    {
-        specs.push_back ({ "SAMPLEBANK", "Source", "Acoustic piano body model", parameterChoiceValues ("SAMPLEBANK"), {}, false, 0 });
-        specs.push_back ({ "FILTERTYPE", "Filter", "Tonal contour", { "Off", "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Brightness roll-off", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (isAcousticStringsPluginName (name))
-    {
-        specs.push_back ({ "SAMPLEBANK", "Source", "Section and articulation profile", parameterChoiceValues ("SAMPLEBANK"), {}, false, 0 });
-        specs.push_back ({ "FILTERTYPE", "Filter", "Section contour", { "Off", "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Upper-harmonic roll-off", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("bass guitar"))
-    {
-        specs.push_back ({ "SAMPLEBANK", "Source", "Bass pickup and playing style", parameterChoiceValues ("SAMPLEBANK"), {}, false, 0 });
-        specs.push_back ({ "FILTERTYPE", "Filter", "Low-end contour", { "Off", "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Top-end roll-off", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("violin"))
-    {
-        specs.push_back ({ "SAMPLEBANK", "Source", "Bow and ensemble profile", parameterChoiceValues ("SAMPLEBANK"), {}, false, 0 });
-        specs.push_back ({ "FILTERTYPE", "Filter", "Body contour", { "Off", "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Upper-harmonic roll-off", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("flute"))
-    {
-        specs.push_back ({ "SAMPLEBANK", "Source", "Breath and register model", parameterChoiceValues ("SAMPLEBANK"), {}, false, 0 });
-        specs.push_back ({ "FILTERTYPE", "Filter", "Air / body contour", { "Off", "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Top-end shape", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("sax"))
-    {
-        specs.push_back ({ "SAMPLEBANK", "Source", "Tenor sax performance profile", parameterChoiceValues ("SAMPLEBANK"), {}, false, 0 });
-        specs.push_back ({ "FILTERTYPE", "Filter", "Reed contour", { "Off", "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Top-edge focus", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("organ"))
-    {
-        specs.push_back ({ "SAMPLEBANK", "Source", "Pipe organ stop profile", parameterChoiceValues ("SAMPLEBANK"), {}, false, 0 });
-        specs.push_back ({ "FILTERTYPE", "Filter", "Upper harmonic contour", { "Off", "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Brightness roll-off", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("sampler"))
-    {
-        specs.push_back ({ "SAMPLEBANK", "Source", "Generated sample bank", parameterChoiceValues ("SAMPLEBANK"), {}, false, 0 });
-        specs.push_back ({ "FILTERTYPE", "Filter", "Playback filter curve", { "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Playback roll-off", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    if (name.contains ("drum"))
-    {
-        specs.push_back ({ "FILTERTYPE", "Tone Filter", "Top-end response", { "Off", "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-        specs.push_back ({ "FILTERSLOPE", "Slope", "Filter steepness", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-        return specs;
-    }
-
-    specs.push_back ({ "OSCTYPE", "Oscillator", "Core harmonic source", { "Sine", "Saw", "Square", "Noise", "Sample" }, {}, false, 0 });
-    specs.push_back ({ "FILTERTYPE", "Filter", "Main timbre curve", { "LP", "BP", "HP", "Notch" }, {}, false, 0 });
-    specs.push_back ({ "FILTERSLOPE", "Slope", "Filter roll-off", { "12 dB", "16 dB", "24 dB" }, {}, false, 0 });
-    return specs;
-}
-
-std::vector<AdvancedVSTiAudioProcessorEditor::KnobSpec> AdvancedVSTiAudioProcessorEditor::buildKnobSpecs() const
-{
-    const auto name = normalizedPluginName (audioProcessor);
-
-    if (name.contains ("vec1"))
-        return {};
-
-    if (name.contains ("graphic eq"))
-        return {
-            { "INPUTGAIN", "Input", "Pre-EQ gain trim" },
-            { "OUTPUTGAIN", "Gain", "Post-EQ gain trim" },
-        };
-
-    if (name.contains ("parametric eq"))
-        return {
-            { "INPUTGAIN", "Input", "Pre-EQ gain trim" },
-            { "OUTPUTGAIN", "Gain", "Post-EQ gain trim" },
-        };
-
-    if (name.contains ("delay"))
-        return {
-            { "FXMIX", "Mix", "Dry / wet blend" },
-            { "DELAYTIME", "L Time", "Left echo spacing" },
-            { "DELAYTIMERIGHT", "R Time", "Right echo spacing" },
-            { "DELAYFEEDBACK", "L Feed", "Left repeat amount" },
-            { "DELAYFEEDBACKRIGHT", "R Feed", "Right repeat amount" },
-            { "DELAYCUTOFFLEFT", "L Cut", "Left feedback cutoff" },
-            { "DELAYCUTOFFRIGHT", "R Cut", "Right feedback cutoff" },
-            { "INPUTGAIN", "Input", "Pre-effect gain" },
-            { "OUTPUTGAIN", "Gain", "Post-effect trim" },
-        };
-
-    if (name.contains ("reverb"))
-        return {
-            { "FXMIX", "Mix", "Dry / wet blend" },
-            { "REVERBTIME", "Time", "Tail length" },
-            { "REVERBDAMP", "Damp", "High-end decay" },
-            { "FXSPREAD", "Width", "Stereo image" },
-            { "INPUTGAIN", "Input", "Pre-effect gain" },
-            { "OUTPUTGAIN", "Gain", "Post-effect trim" },
-        };
-
-    if (name.contains ("chorus"))
-        return {
-            { "FXMIX", "Mix", "Dry / wet blend" },
-            { "FXRATE", "Rate", "LFO speed" },
-            { "FXINTENSITY", "Depth", "Modulation depth" },
-            { "FXCOLOUR", "Color", "Delay color" },
-            { "FXSPREAD", "Spread", "Stereo offset" },
-            { "OUTPUTGAIN", "Gain", "Post-effect trim" },
-        };
-
-    if (name.contains ("flanger"))
-        return {
-            { "FXMIX", "Mix", "Dry / wet blend" },
-            { "FXRATE", "Rate", "Sweep speed" },
-            { "FXINTENSITY", "Depth", "Comb depth" },
-            { "FXCOLOUR", "Color", "Delay offset" },
-            { "FXSPREAD", "Spread", "Feedback / stereo spread" },
-            { "OUTPUTGAIN", "Gain", "Post-effect trim" },
-        };
-
-    if (name.contains ("phaser"))
-        return {
-            { "FXMIX", "Mix", "Dry / wet blend" },
-            { "FXRATE", "Rate", "Sweep speed" },
-            { "FXINTENSITY", "Depth", "Notch depth" },
-            { "FXCOLOUR", "Color", "Centre frequency" },
-            { "FXSPREAD", "Spread", "Stereo offset" },
-            { "OUTPUTGAIN", "Gain", "Post-effect trim" },
-        };
-
-    if (name.contains ("overdrive"))
-        return {
-            { "DRIVE", "Drive", "Input saturation" },
-            { "TONE", "Tone", "Post-drive brightness" },
-            { "FXMIX", "Mix", "Parallel blend" },
-            { "INPUTGAIN", "Input", "Pre-drive gain" },
-            { "OUTPUTGAIN", "Gain", "Post-drive trim" },
-        };
-
-    if (name.contains ("distortion"))
-        return {
-            { "DRIVE", "Drive", "Input saturation" },
-            { "TONE", "Tone", "Post-drive brightness" },
-            { "FXSPREAD", "Bias", "Asymmetry / edge" },
-            { "FXMIX", "Mix", "Parallel blend" },
-            { "INPUTGAIN", "Input", "Pre-drive gain" },
-            { "OUTPUTGAIN", "Gain", "Post-drive trim" },
-        };
-
-    if (name.contains ("compress"))
-        return {
-            { "THRESHOLD", "Threshold", "Compression threshold" },
-            { "RATIO", "Ratio", "Compression ratio" },
-            { "COMPATTACK", "Attack", "Attack time (ms)" },
-            { "COMPRELEASE", "Release", "Release time (ms)" },
-            { "MAKEUPGAIN", "Makeup", "Gain after compression" },
-            { "FXMIX", "Mix", "Parallel blend" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
-        };
-
-    if (name.contains ("amp emulator"))
-        return {
-            { "DRIVE", "Drive", "Preamp saturation" },
-            { "TONE", "Tone", "Cab / tone stack brightness" },
-            { "PRESENCE", "Presence", "Upper-mid bite" },
-            { "FXMIX", "Mix", "Dry / amped blend" },
-            { "INPUTGAIN", "Input", "Preamp gain" },
-            { "OUTPUTGAIN", "Gain", "Post-amp trim" },
-        };
-
-    if (name.contains ("bit crusher"))
-        return {
-            { "BITDEPTH", "Bits", "Quantisation depth" },
-            { "SAMPLEREDUCE", "Rate", "Sample hold amount" },
-            { "FXMIX", "Mix", "Dry / wet blend" },
-            { "INPUTGAIN", "Input", "Pre-crush gain" },
-            { "OUTPUTGAIN", "Gain", "Post-crush trim" },
-        };
-
-    if (name.contains ("rhythm gate"))
-        return {
-            { "RHYTHMGATE_RATE", "Rate", "Gate speed" },
-            { "RHYTHMGATE_DEPTH", "Depth", "Gate amount" },
-            { "GATEFLOOR", "Floor", "Minimum open level" },
-            { "FXMIX", "Mix", "Dry / wet blend" },
-            { "FXSPREAD", "Stereo", "Channel offset" },
-            { "OUTPUTGAIN", "Gain", "Post-gate trim" },
-        };
-
-    if (isTributeVirus())
-        return {
-            { "MASTERLEVEL", "Gain", "Output level" },
-            { "UNISON", "Unison", "Voice stack" },
-            { "DETUNE", "Spread", "Unison width" },
-            { "LFO1RATE", "LFO 1 Rate", "Pitch motion" },
-            { "LFO1PITCH", "LFO 1 Amt", "Pitch depth" },
-            { "LFO2RATE", "LFO 2 Rate", "Filter motion" },
-            { "LFO2FILTER", "LFO 2 Amt", "Filter depth" },
-
-            { "OSCTYPE", "Wave", "Selected oscillator waveform" },
-            { "OSC1SEMITONE", "Semitone", "Selected oscillator pitch" },
-            { "OSC2MIX", "Osc Mix", "Blend osc 2" },
-            { "SUBOSCLEVEL", "Osc 3 / Sub", "Third osc support" },
-            { "NOISELEVEL", "Noise", "Noise bed" },
-            { "RINGMOD", "Ring Mod", "Metallic edge" },
-            { "FMAMOUNT", "FM Amt", "Cross-mod bite" },
-            { "SYNC", "Sync", "Hard sync" },
-            { "OSC1PW", "Pulse Width", "Selected oscillator shape" },
-            { "OSC1DETUNE", "Detune", "Selected oscillator fine tuning" },
-
-            { "CUTOFF", "Cutoff 1", "Filter 1 freq" },
-            { "RESONANCE", "Resonance", "Filter focus" },
-            { "FILTERENVAMOUNT", "Env Amt", "Env to filter" },
-            { "CUTOFF2", "Cutoff 2", "Filter 2 freq" },
-            { "FILTERBALANCE", "Filt Bal", "1 to 2 mix" },
-            { "FILTATTACK", "Flt Attack", "Envelope rise" },
-            { "FILTDECAY", "Flt Decay", "Envelope fall" },
-            { "FILTSUSTAIN", "Flt Sustain", "Envelope hold" },
-            { "FILTRELEASE", "Flt Release", "Envelope tail" },
-
-            { "AMPATTACK", "Amp Attack", "Level rise" },
-            { "AMPDECAY", "Amp Decay", "Level fall" },
-            { "AMPSUSTAIN", "Amp Sustain", "Level hold" },
-            { "AMPRELEASE", "Amp Release", "Level tail" },
-
-            { "ARPRATE", "Arp Rate", "Pattern speed" },
-            { "RHYTHMGATE_RATE", "Gate Rate", "Rhythm speed" },
-            { "RHYTHMGATE_DEPTH", "Gate Depth", "Rhythm amount" },
-
-            { "FXMIX", "FX Mix", "Insert blend" },
-            { "FXINTENSITY", "FX Int", "Insert depth" },
-            { "FXRATE", "FX Rate", "Insert movement" },
-            { "FXCOLOUR", "FX Color", "Insert tone" },
-            { "FXSPREAD", "FX Spread", "Insert width" },
-            { "DELAYSEND", "Delay Send", "Send level" },
-            { "DELAYTIME", "Delay Time", "Echo space" },
-            { "DELAYFEEDBACK", "Feedback", "Echo repeats" },
-            { "REVERBMIX", "Reverb", "Room blend" },
-        };
-
-    if (name.contains ("808"))
+        const auto key = name.toLowerCase();
+            if (key.contains ("808"))
         return {
             { "FMAMOUNT", "Accent", "", -1 },
             { "DRUMMASTERLEVEL", "Volume", "", -1 },
@@ -5292,10 +1327,9 @@ std::vector<AdvancedVSTiAudioProcessorEditor::KnobSpec> AdvancedVSTiAudioProcess
             { "DRUMLEVEL_CLAVE", "Clave", "", 48 },
             { "DRUMLEVEL_MARACA", "Maraca", "", 49 },
             { "DRUMLEVEL_PERC", "Perc", "", 50 },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("303"))
+    if (key.contains ("303"))
         return {
             { "DETUNE", "Tune", "Fine tuning around the sweet spot" },
             { "CUTOFF", "Cutoff", "Main acid filter sweep" },
@@ -5304,10 +1338,9 @@ std::vector<AdvancedVSTiAudioProcessorEditor::KnobSpec> AdvancedVSTiAudioProcess
             { "AMPDECAY", "Decay", "Short acidic note length" },
             { "FMAMOUNT", "Accent", "Extra bite and hit emphasis" },
             { "OSCGATE", "Slide", "Held length and glide-style overlap" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("drum"))
+    if (key.contains ("drum"))
         return {
             { "FMAMOUNT", "Accent", "", -1 },
             { "DRUMMASTERLEVEL", "Volume", "", -1 },
@@ -5353,2941 +1386,639 @@ std::vector<AdvancedVSTiAudioProcessorEditor::KnobSpec> AdvancedVSTiAudioProcess
             { "DRUMLEVEL_CLAVE", "Clave", "", 48 },
             { "DRUMLEVEL_MARACA", "Maraca", "", 49 },
             { "DRUMLEVEL_PERC", "Perc", "", 50 },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("piano"))
+    if (key.contains ("piano") && ! AIMS_MODELLED_INSTRUMENT)
         return {
             { "CUTOFF", "Tone", "Brightness and felt" },
-            { "SOURCEBLEND", "Blend", "Raw sample to profile mix" },
             { "FILTERENVAMOUNT", "Hammer", "Transient snap" },
             { "AMPDECAY", "Decay", "Body bloom" },
             { "AMPRELEASE", "Release", "Tail length" },
             { "REVERBMIX", "Room", "Instrument space" },
             { "FXMIX", "Color", "Subtle cabinet / character" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (isAcousticStringsPluginName (name))
+    if (key=="strings")
         return {
             { "CUTOFF", "Tone", "Section brightness" },
-            { "SOURCEBLEND", "Blend", "Raw sample to profile mix" },
             { "FILTERENVAMOUNT", "Bow", "Attack and bow pressure" },
             { "AMPATTACK", "Attack", "Section onset" },
             { "AMPRELEASE", "Release", "Ensemble tail" },
             { "REVERBMIX", "Room", "Stage depth" },
             { "FXMIX", "Ensemble", "Width and motion" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("bass guitar"))
+    if (key.contains ("bass guitar"))
         return {
             { "CUTOFF", "Tone", "Pickup brightness" },
-            { "SOURCEBLEND", "Blend", "Raw sample to profile mix" },
             { "RESONANCE", "Res", "Focused edge" },
             { "FILTERENVAMOUNT", "Attack", "Pluck emphasis" },
             { "AMPDECAY", "Decay", "String settle" },
             { "AMPRELEASE", "Release", "Tail length" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("violin"))
+    if (key.contains ("violin"))
         return {
             { "CUTOFF", "Tone", "Bow brightness" },
-            { "SOURCEBLEND", "Blend", "Raw sample to profile mix" },
             { "AMPATTACK", "Attack", "Bow rise" },
             { "AMPRELEASE", "Release", "Bow-off tail" },
             { "LFO1PITCH", "Vibrato", "Pitch motion" },
             { "REVERBMIX", "Room", "Stage space" },
             { "FXMIX", "Ensemble", "Width and movement" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("flute"))
+   #if AIMS_MODELLED_INSTRUMENT
+    if (key.isNotEmpty())
+        return {
+            { "ACEXCITE", mutagen::acoustic::macros[0], "Articulation and strength" },
+            { "ACSHAPE", mutagen::acoustic::macros[1], "Resonant character" },
+            { "ACMOTION", mutagen::acoustic::macros[2], "Movement of sustained notes" },
+            { "CUTOFF", "Tone", "High frequency roll-off" },
+            { "AMPATTACK", "Attack", "Time to reach full level" },
+            { "AMPRELEASE", "Release", "Note-off decay" },
+            { "REVERBMIX", "Room", "Stage ambience" },
+            { "FXMIX", "Ensemble", "Chorus mix" },
+        };
+   #endif
+    if (key.contains ("flute"))
         return {
             { "CUTOFF", "Tone", "Air brightness" },
-            { "SOURCEBLEND", "Blend", "Raw sample to profile mix" },
             { "AMPATTACK", "Attack", "Breath onset" },
             { "AMPRELEASE", "Release", "Breath tail" },
             { "LFO1PITCH", "Vibrato", "Pitch motion" },
             { "REVERBMIX", "Room", "Air around the source" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("sax"))
+    if (key.contains ("sax"))
         return {
             { "CUTOFF", "Tone", "Reed brightness" },
-            { "SOURCEBLEND", "Blend", "Raw sample to profile mix" },
             { "RESONANCE", "Focus", "Nasal peak" },
             { "FILTERENVAMOUNT", "Bite", "Attack push" },
             { "LFO1PITCH", "Vibrato", "Pitch motion" },
             { "FXMIX", "Color", "Saturation / body" },
             { "REVERBMIX", "Room", "Stage depth" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("organ"))
+    if (key.contains ("organ"))
         return {
             { "CUTOFF", "Tone", "Top-end contour" },
-            { "SOURCEBLEND", "Blend", "Raw sample to profile mix" },
             { "FXMIX", "Chorus", "Motion blend" },
             { "FXINTENSITY", "Depth", "Rotary / chorus depth" },
             { "AMPRELEASE", "Release", "Key-off tail" },
             { "REVERBMIX", "Room", "Cabinet / hall space" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("bass"))
+    if (key.contains ("bass"))
         return {
             { "CUTOFF", "Cutoff", "Low-end brightness" },
             { "RESONANCE", "Resonance", "Focused filter edge" },
             { "FILTERENVAMOUNT", "Env Mod", "Envelope filter push" },
-            { "AMPDECAY", "Decay", "Acid-style note falloff" },
-            { "FMAMOUNT", "Accent", "High-velocity 303-style emphasis" },
-            { "OSCGATE", "Slide", "Legato tie and glide response" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
+            { "FMAMOUNT", "Growl", "Extra harmonic bite" },
+            { "AMPRELEASE", "Release", "Tail and sustain feel" },
         };
 
-    if (name.contains ("pad"))
-        return {
-            { "CUTOFF", "Cutoff", "Brightness and air" },
-            { "AMPATTACK", "Attack", "Slow onset" },
-            { "AMPRELEASE", "Release", "Tail length" },
-            { "DETUNE", "Detune", "Ensemble spread" },
-            { "FILTERENVAMOUNT", "Bloom", "Envelope swell depth" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
-        };
-
-    if (name.contains ("lead") || name.contains ("pluck"))
+    if (key.contains ("lead") || key.contains ("pluck"))
         return {
             { "CUTOFF", "Cutoff", "Top-end bite" },
             { "RESONANCE", "Resonance", "Focused edge" },
             { "FMAMOUNT", "Bite", "Extra harmonic attack" },
             { "AMPDECAY", "Decay", "Hook length" },
             { "FILTERENVAMOUNT", "Env Mod", "Filter snap" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
 
-    if (name.contains ("sampler"))
+    if (key.contains ("sampler"))
         return {
             { "SAMPLESTART", "Start", "Playback start point" },
             { "SAMPLEEND", "End", "Playback end point" },
             { "CUTOFF", "Cutoff", "Tone shaping" },
             { "AMPRELEASE", "Release", "Tail length" },
-            { "OUTPUTGAIN", "Gain", "Final output trim" },
         };
-
-    return {
-        { "DETUNE", "Detune", "Unison spread" },
-        { "FMAMOUNT", "FM", "Frequency modulation amount" },
-        { "SYNC", "Sync", "Oscillator sync intensity" },
-        { "CUTOFF", "Cutoff", "Filter brightness" },
-        { "RESONANCE", "Resonance", "Filter focus" },
-        { "FILTERENVAMOUNT", "Env Mod", "Envelope filter amount" },
-        { "LFO1RATE", "LFO 1", "Primary movement speed" },
-        { "LFO2RATE", "LFO 2", "Secondary movement speed" },
-        { "OUTPUTGAIN", "Gain", "Final output trim" },
-    };
-}
-
-std::vector<AdvancedVSTiAudioProcessorEditor::DrumPadSpec> AdvancedVSTiAudioProcessorEditor::buildDrumPadSpecs() const
-{
-    auto makePadSpec = [] (juce::String levelParamId,
-                           juce::String sustainParamId,
-                           juce::String releaseParamId,
-                           juce::String title,
-                           juce::String note,
-                           int midiNote)
-    {
-        DrumPadSpec spec;
-        spec.levelParamId = std::move (levelParamId);
-        spec.sustainParamId = std::move (sustainParamId);
-        spec.releaseParamId = std::move (releaseParamId);
-        spec.title = std::move (title);
-        spec.note = std::move (note);
-        spec.midiNote = midiNote;
-        return spec;
-    };
-
-    if (audioProcessor.isVec1DrumPadFlavor())
-    {
-        std::vector<DrumPadSpec> specs;
-        specs.reserve (static_cast<size_t> (audioProcessor.externalPadCount()));
-        for (int padIndex = 0; padIndex < audioProcessor.externalPadCount(); ++padIndex)
-        {
-            const auto state = audioProcessor.getExternalPadState (padIndex);
-            specs.push_back (makePadSpec (audioProcessor.externalPadLevelParameterId (padIndex),
-                                          audioProcessor.externalPadSustainParameterId (padIndex),
-                                          audioProcessor.externalPadReleaseParameterId (padIndex),
-                                          state.title,
-                                          state.note,
-                                          state.midiNote));
-        }
-        return specs;
+        return {};
     }
 
-    std::vector<DrumPadSpec> specs;
-    specs.reserve (15);
-    specs.push_back (makePadSpec ("DRUMLEVEL_KICK", {}, {}, "Bass Drum", "C1", 36));
-    specs.push_back (makePadSpec ("DRUMLEVEL_RIM", {}, {}, "Rim Shot", "C#1", 37));
-    specs.push_back (makePadSpec ("DRUMLEVEL_SNARE", {}, {}, "Snare", "D1", 38));
-    specs.push_back (makePadSpec ("DRUMLEVEL_CLAP", {}, {}, "Clap", "D#1", 39));
-    specs.push_back (makePadSpec ("DRUMLEVEL_CLOSED_HAT", {}, {}, "Closed Hat", "E1", 40));
-    specs.push_back (makePadSpec ("DRUMLEVEL_OPEN_HAT", {}, {}, "Open Hat", "F1", 41));
-    specs.push_back (makePadSpec ("DRUMLEVEL_LOW_TOM", {}, {}, "Low Tom", "F#1", 42));
-    specs.push_back (makePadSpec ("DRUMLEVEL_MID_TOM", {}, {}, "Mid Tom", "G1", 43));
-    specs.push_back (makePadSpec ("DRUMLEVEL_HIGH_TOM", {}, {}, "High Tom", "G#1", 44));
-    specs.push_back (makePadSpec ("DRUMLEVEL_CRASH", {}, {}, "Crash", "A1", 45));
-    specs.push_back (makePadSpec ("DRUMLEVEL_RIDE", {}, {}, "Ride", "A#1", 46));
-    specs.push_back (makePadSpec ("DRUMLEVEL_COWBELL", {}, {}, "Cowbell", "B1", 47));
-    specs.push_back (makePadSpec ("DRUMLEVEL_CLAVE", {}, {}, "Clave", "C2", 48));
-    specs.push_back (makePadSpec ("DRUMLEVEL_MARACA", {}, {}, "Maraca", "C#2", 49));
-    specs.push_back (makePadSpec ("DRUMLEVEL_PERC", {}, {}, "Perc", "D2", 50));
-    return specs;
-}
-
-void AdvancedVSTiAudioProcessorEditor::paintNativeFxVisualizer (juce::Graphics& g) const
-{
-    if (! audioProcessor.isNativeFxFlavor() || nativeFxVisualizerBounds.isEmpty())
-        return;
-
-    const auto name = normalizedPluginName (audioProcessor);
-    const auto panelFill = (theme.faceplate.isTransparent() ? theme.panel : theme.faceplate).withAlpha (0.94f);
-    const auto innerFill = theme.panel.withAlpha (0.72f);
-    const auto outline = theme.panelEdge.withAlpha (0.92f);
-    const auto gridColour = theme.panelEdge.withAlpha (0.16f);
-    const auto titleColour = theme.text.withAlpha (0.95f);
-    const auto hintColour = theme.hint.withAlpha (0.92f);
-    const auto primary = theme.accent.brighter (0.18f);
-    const auto secondary = theme.accentGlow.interpolatedWith (theme.text, 0.22f).withAlpha (0.95f);
-    const auto nowSeconds = static_cast<float> (juce::Time::getMillisecondCounterHiRes() * 0.00032);
-    auto panel = nativeFxVisualizerBounds.toFloat().reduced (2.0f);
-
-    g.setColour (juce::Colours::black.withAlpha (0.18f));
-    g.fillRoundedRectangle (panel.translated (0.0f, 2.0f), 18.0f);
-    g.setColour (panelFill);
-    g.fillRoundedRectangle (panel, 18.0f);
-    g.setColour (innerFill);
-    g.fillRoundedRectangle (panel.reduced (1.5f), 16.0f);
-    g.setColour (outline);
-    g.drawRoundedRectangle (panel, 18.0f, 1.1f);
-    g.setColour (theme.accent.withAlpha (0.2f));
-    g.fillRoundedRectangle (juce::Rectangle<float> (panel.getX() + 16.0f, panel.getY() + 12.0f, panel.getWidth() - 32.0f, 2.2f), 1.1f);
-
-    auto content = panel.reduced (18.0f, 16.0f);
-    auto header = content.removeFromTop (20.0f);
-    content.removeFromTop (6.0f);
-    auto plot = content;
-
-    const auto actualValue = [this] (const juce::String& paramId, float fallbackValue)
+    void buildMachine()
     {
-        if (auto* parameter = dynamic_cast<juce::RangedAudioParameter*> (audioProcessor.apvts.getParameter (paramId)))
-            return parameter->convertFrom0to1 (parameter->getValue());
-        return fallbackValue;
-    };
-
-    const auto choiceIndex = [this] (const juce::String& paramId, int fallbackValue)
-    {
-        if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter (paramId)))
-            return choice->getIndex();
-        return fallbackValue;
-    };
-
-    const auto choiceText = [this] (const juce::String& paramId, const juce::String& fallbackValue)
-    {
-        if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter (paramId)))
+        auto& pg=page ("Kit");
+        pg.row (115);
+        filter (pg.group ("Tone filter",3));
+        auto& global=pg.group ("Kit",2);
+        global.add ("DETUNE","Kit tune"); global.add ("OSCGATE","Gate");
+        const auto list=macros();
+        int index=0;
+        auto bank=[&](String title,int n)
         {
-            const auto index = juce::jlimit (0, choice->choices.size() - 1, choice->getIndex());
-            return choice->choices[index];
-        }
-        return fallbackValue;
-    };
-
-    const auto drawHeader = [&] (const juce::String& title, const juce::String& detail)
-    {
-        auto leftArea = header.removeFromLeft (juce::jmin (280.0f, header.getWidth() * 0.52f));
-        g.setFont (juce::Font (11.2f, juce::Font::bold));
-        g.setColour (titleColour);
-        g.drawFittedText (title.toUpperCase(), leftArea.toNearestInt(), juce::Justification::centredLeft, 1, 0.75f);
-        g.setFont (juce::Font (10.0f, juce::Font::plain));
-        g.setColour (hintColour);
-        g.drawFittedText (detail, header.toNearestInt(), juce::Justification::centredRight, 1, 0.72f);
-    };
-
-    const auto drawGrid = [&] (juce::Rectangle<float> area, int columns, int rows, bool emphasiseMidLine)
-    {
-        g.setColour (theme.background.brighter (0.03f).withAlpha (0.48f));
-        g.fillRoundedRectangle (area, 14.0f);
-        g.setColour (outline.withAlpha (0.38f));
-        g.drawRoundedRectangle (area, 14.0f, 0.9f);
-        g.setColour (gridColour);
-
-        for (int column = 1; column < columns; ++column)
-        {
-            const auto x = juce::jmap (static_cast<float> (column) / static_cast<float> (columns),
-                                       area.getX(), area.getRight());
-            g.drawVerticalLine (juce::roundToInt (x), area.getY() + 6.0f, area.getBottom() - 6.0f);
-        }
-
-        for (int row = 1; row < rows; ++row)
-        {
-            const auto y = juce::jmap (static_cast<float> (row) / static_cast<float> (rows),
-                                       area.getY(), area.getBottom());
-            g.drawHorizontalLine (juce::roundToInt (y), area.getX() + 6.0f, area.getRight() - 6.0f);
-        }
-
-        if (emphasiseMidLine)
-        {
-            g.setColour (theme.accent.withAlpha (0.2f));
-            g.drawHorizontalLine (juce::roundToInt (area.getCentreY()), area.getX() + 4.0f, area.getRight() - 4.0f);
-        }
-    };
-
-    const auto drawGainRail = [&] (juce::Rectangle<float> area, float gainDb, const juce::String& label, juce::Colour colour)
-    {
-        g.setColour (theme.panelEdge.withAlpha (0.42f));
-        g.drawRoundedRectangle (area, 4.0f, 0.9f);
-        auto fill = area.reduced (1.5f);
-        fill = fill.removeFromBottom (fill.getHeight() * normalizedRange (gainDb, -24.0f, 24.0f));
-        g.setColour (colour.withAlpha (0.85f));
-        g.fillRoundedRectangle (fill, 2.6f);
-        g.setFont (juce::Font (9.2f, juce::Font::bold));
-        g.setColour (hintColour);
-        g.drawFittedText (label, area.withY (area.getBottom() + 4.0f).withHeight (10.0f).toNearestInt(),
-                          juce::Justification::centred, 1, 0.7f);
-    };
-
-    const auto drawFrequencyGuides = [&] (juce::Rectangle<float> area)
-    {
-        g.setFont (juce::Font (8.8f, juce::Font::plain));
-        g.setColour (hintColour.withAlpha (0.75f));
-        for (float frequency : { 40.0f, 100.0f, 250.0f, 1000.0f, 4000.0f, 10000.0f, 16000.0f })
-        {
-            const auto x = juce::jmap (logFrequencyNorm (frequency), area.getX(), area.getRight());
-            g.drawVerticalLine (juce::roundToInt (x), area.getY() + 4.0f, area.getBottom() - 14.0f);
-            g.drawFittedText (formatEqFrequencyLabel (frequency),
-                              juce::Rectangle<int> (juce::roundToInt (x - 20.0f),
-                                                    juce::roundToInt (area.getBottom() - 13.0f),
-                                                    40,
-                                                    12),
-                              juce::Justification::centred,
-                              1,
-                              0.7f);
-        }
-    };
-
-    const auto drawAnalyzerTrace = [&] (juce::Rectangle<float> area, bool postEq, juce::Colour colour, float strokeWidth)
-    {
-        juce::Path trace;
-        const auto binCount = AdvancedVSTiAudioProcessor::eqAnalyzerBinCount();
-        const auto sampleRate = audioProcessor.getSampleRate() > 10.0 ? audioProcessor.getSampleRate() : 44100.0;
-        const auto nyquist = sampleRate * 0.5;
-
-        for (int pointIndex = 0; pointIndex <= 140; ++pointIndex)
-        {
-            const auto xNorm = static_cast<float> (pointIndex) / 140.0f;
-            const auto frequency = std::exp (std::log (40.0f) + xNorm * (std::log (16000.0f) - std::log (40.0f)));
-            const auto bin = juce::jlimit (0,
-                                           binCount - 1,
-                                           juce::roundToInt ((frequency / nyquist) * static_cast<double> (binCount - 1)));
-            const auto magnitudeDb = audioProcessor.getEqAnalyzerMagnitudeDb (postEq, bin);
-            const auto point = plotPoint (area, xNorm, normalizedRange (magnitudeDb, -96.0f, 12.0f));
-            if (pointIndex == 0)
-                trace.startNewSubPath (point);
-            else
-                trace.lineTo (point);
-        }
-
-        g.setColour (colour);
-        g.strokePath (trace, juce::PathStrokeType (strokeWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    };
-
-    const auto drawEqSpectrogram = [&] (juce::Rectangle<float> area,
-                                        const std::array<std::array<float, eqHistoryRows>, eqHistoryColumns>& history,
-                                        const juce::String& label,
-                                        juce::Colour baseColour)
-    {
-        auto titleArea = area.removeFromLeft (48.0f);
-        g.setFont (juce::Font (8.8f, juce::Font::bold));
-        g.setColour (hintColour.withAlpha (0.88f));
-        g.drawFittedText (label, titleArea.toNearestInt(), juce::Justification::centredLeft, 1, 0.75f);
-
-        g.setColour (theme.background.brighter (0.04f).withAlpha (0.62f));
-        g.fillRoundedRectangle (area, 8.0f);
-        g.setColour (outline.withAlpha (0.5f));
-        g.drawRoundedRectangle (area, 8.0f, 0.9f);
-
-        const int availableColumns = eqHistoryPrimed ? eqHistoryColumns : juce::jmax (1, eqHistoryWriteIndex);
-        const auto cellWidth = area.getWidth() / static_cast<float> (juce::jmax (1, availableColumns));
-        const auto cellHeight = area.getHeight() / static_cast<float> (eqHistoryRows);
-
-        for (int column = 0; column < availableColumns; ++column)
-        {
-            const auto sourceIndex = eqHistoryPrimed ? ((eqHistoryWriteIndex + column) % eqHistoryColumns)
-                                                     : juce::jlimit (0, eqHistoryColumns - 1, column);
-            for (int row = 0; row < eqHistoryRows; ++row)
+            auto& g=pg.group (title,n);
+            for (int j=0;j<n;++j)
             {
-                const auto magnitude = history[static_cast<size_t> (sourceIndex)][static_cast<size_t> (row)];
-                const auto alpha = 0.04f + magnitude * 0.78f;
-                const auto cellX = area.getX() + column * cellWidth;
-                const auto cellY = area.getBottom() - (row + 1) * cellHeight;
-                g.setColour (baseColour.withAlpha (alpha));
-                g.fillRect (juce::Rectangle<float> (cellX, cellY, cellWidth + 0.6f, cellHeight + 0.6f));
+                if (index >= (int) list.size()) break;
+                const auto& spec=list[(size_t)index++];
+                g.add (spec.id,spec.title,1,spec.midi);
+            }
+        };
+        pg.row (122);bank ("Master",4); bank ("Kick",4); bank ("Snare",4);
+        pg.row (122);bank ("Low tom",3); bank ("Mid tom",3); bank ("High tom",3); bank ("Rim & clap",2);
+        pg.row (122);bank ("Hi-hats",4);bank ("Cymbals",4);bank ("Percussion",4);
+        for (auto label : {"Kick","Rim","Snare","Clap","Closed","Open","Low","Mid","High","Crash","Ride","Bell","Clave","Maraca","Perc"})
+            makePad (label,36+pads.size());
+    }
+
+    void makePad (String label,int note)
+    {
+        const auto i=pads.size();
+        auto* padButton=pads.add (new Pad (label,note,lf.accent,vec));
+        padButton->onClick=[this,i]{ fire (i); };
+        addAndMakeVisible (*padButton);
+    }
+    void fire (int i)
+    {
+        if (!isPositiveAndBelow (i,pads.size())) return;
+        if (vec)
+        {
+            pads[selectedPad]->setToggleState (false,dontSendNotification);
+            padControls[selectedPad]->setVisible (false);
+            selectedPad=i;
+            pads[i]->setToggleState (true,dontSendNotification);
+            showPadControls();
+            updateSamples();
+            repaint (inspector);
+            repaint (header);
+        }
+        else selectedPad=i;
+        pads[i]->pulse();
+        p.previewDrumPad (36+i);
+    }
+    void showPadControls()
+    {
+        const bool kick = selectedPad == 0;
+        const bool synth = kick && kickPage.getToggleState();
+        kickPage.setVisible (kick);
+        kickPage.setButtonText (synth ? "Pad controls" : "Kick synth");
+        padControls[selectedPad]->setVisible (!synth);
+        kickDials->setVisible (synth);
+    }
+
+    void buildPads()
+    {
+        for (int i=0; i<p.externalPadCount(); ++i)
+        {
+            const auto state=p.getExternalPadState (i);
+            makePad (state.title,state.midiNote);
+            auto* g=padControls.add (new Group (p,lf,"Pad sound"));
+            g->add (p.externalPadLevelParameterId (i),"Level");
+            g->add (p.padPanId (i),"Pan");
+            g->add (p.padTuningId (i),"Tune");
+            g->add (p.padAttackId (i),"Attack");
+            g->add (p.externalPadSustainParameterId (i),"Hold");
+            g->add (p.externalPadReleaseParameterId (i),"Release");
+            g->add ("LOGENV", "Log tails");
+            addChildComponent (*g);
+        }
+        if (!pads.isEmpty())
+        {
+            kickDials=std::make_unique<Group> (p,lf,"Kick synth");
+            for (const auto& control : mutagen::kick::controls)
+                kickDials->add (control.id,control.caption);
+            addChildComponent (*kickDials);
+            addAndMakeVisible (kickPage);
+            kickPage.setTooltip ("Blend a descending sine with this pad. Hold and Release shape the tail.");
+            kickPage.onClick = [this]
+            {
+                kickPage.setToggleState (!kickPage.getToggleState(),dontSendNotification);
+                showPadControls();
+            };
+            kickPage.setToggleState (p.apvts.getParameter ("KICKMIX")->getValue() > 0,dontSendNotification);
+            pads[0]->setToggleState (true,dontSendNotification);
+            showPadControls();
+            updateSamples();
+        }
+    }
+
+    void handleAsyncUpdate() override
+    {
+        if (vec)
+        {
+            preset.setSelectedId (p.currentKit()+1, dontSendNotification);
+            updateSamples();
+            repaint (header);
+        }
+    }
+
+    void updateSamples()
+    {
+        for (int i=0;i<pads.size();++i)
+        {
+            auto& button=*pads[i];
+            const auto state=p.getExternalPadState (i);
+            auto sound=state.sample;
+            if (i==0)
+            {
+                const float mix=p.apvts.getParameter ("KICKMIX")->getValue();
+                if (mix>=.9999f)sound="Synth kick";
+                else if (mix>0.f)sound="Synth + "+sound;
+            }
+            const float gain=p.apvts.getParameter (p.externalPadLevelParameterId (i))->getValue();
+            if (sound!=button.sample || state.title!=button.title || button.level!=gain
+                || displayedKit!=state.preset)
+            {
+                button.title=state.title;
+                button.setName (state.title + " " + state.note);
+                button.sample=sound;
+                button.setTooltip (state.title+"  /  "+state.preset+"  /  "+sound);
+                button.level=gain;
+                button.repaint();
+            }
+            if (i!=selectedPad) continue;
+            const auto count = (int) p.personalPadChoices (selectedPad).size();
+            browse.setEnabled (count > 0 || state.personalSlot != 0);
+            browse.setButtonText (count > 0 ? "Browse (" + String (count) + ")" : "Browse");
+            browse.setTooltip (count > 0 ? "Search your packs or restore this pad's kit sound"
+                                          : "No imported one-shots for this pad");
+            prev.setEnabled (state.canStepLeft);
+            next.setEnabled (state.canStepRight);
+            if (sampleName!=sound || sampleBank!=state.preset)
+            {
+                sampleName=sound; sampleBank=state.preset;
+                repaint (inspector);
+                repaint (header);
             }
         }
-    };
+        if (vec) displayedKit=sampleBank;
+    }
 
-    if (isEqPluginName (name))
+    void buildVirus()
     {
-        const auto sampleRate = audioProcessor.getSampleRate() > 10.0 ? audioProcessor.getSampleRate() : 44100.0;
-        auto eqPlot = plot.reduced (10.0f, 6.0f);
-        auto spectrogramArea = eqPlot.removeFromBottom (94.0f);
-        eqPlot.removeFromBottom (10.0f);
-        drawGrid (eqPlot, 8, 6, true);
-        drawFrequencyGuides (eqPlot);
-
-        juce::Path responsePath;
-        std::vector<juce::dsp::IIR::Coefficients<float>::Ptr> coefficients;
-        std::vector<std::pair<float, float>> nodes;
-
-        if (isGraphicEqPluginName (name))
+        auto& osc=page ("Oscillators");
+        // The waveform selectors remain reachable from every edit page.
+        for (int i=0; i<3; ++i)
         {
-            const auto modeIndex = choiceIndex ("GRAPHICEQMODE", 2);
-            const auto activeBandCount = graphicEqBandCountForModeIndex (modeIndex);
-            for (int bandIndex = 0; bandIndex < activeBandCount; ++bandIndex)
+            auto* button = oscSelect.add (new Key ("OSC " + String(i+1), lf.accent));
+            button->setTooltip ("Select oscillator " + String(i+1) + " and choose a waveform");
+            button->onClick = [this,i]
             {
-                const auto suffix = juce::String (bandIndex + 1);
-                const auto gainDb = actualValue ("GRAPHICEQGAIN" + suffix, 0.0f);
-                const auto frequency = graphicEqBandFrequencyPreview (activeBandCount, bandIndex);
-                coefficients.push_back (makeGraphicEqPreviewCoefficient (bandIndex, activeBandCount, gainDb, sampleRate));
-                nodes.push_back ({ frequency, gainDb });
+                showPage (0);
+                for (int j=0; j<3; ++j)
+                {
+                    oscSelect[j]->setToggleState (j==i,dontSendNotification);
+                    pages[0]->groups[j]->focusedOsc = (j==i);
+                }
+                pages[0]->repaint();
+                pages[0]->groups[i]->controls[0]->combo->showPopup();
+            };
+            addAndMakeVisible (button);
+        }
+        for (int i=1;i<=3;++i)
+        {
+            const auto id="OSC"+String(i);
+            osc.row (1);
+            auto& g=osc.group ("Oscillator "+String(i));
+            g.add (i==1 ? "OSCTYPE" : id+"TYPE","Waveform",1.65f);
+            g.add (id+"SEMITONE","Semitone");g.add (id+"DETUNE","Detune");g.add (id+"PW","Pulse width");
+            auto* wave = g.controls[0]->combo.get();
+            if (i > 1) wave->setItemEnabled (5,false);
+            auto describe = [&g, wave]
+            {
+                auto* shape = g.controls[3];
+                const int choice = wave->getSelectedId();
+                shape->name = choice == 6 ? "Saw spread" : choice >= 7 ? "WT shape" : "Pulse width";
+                shape->setEnabled (choice == 3 || choice >= 6);
+                shape->repaint();
+            };
+            wave->onChange = describe;
+            describe();
+            if (i==1)
+            {
+                g.add ("UNISON","Unison");g.add ("DETUNE","Spread");
+                g.add ("PORTAMENTO","Glide");g.add ("MONOENABLE","Mono");
             }
+            if (i==2)
+            {
+                g.add ("OSC2MIX","Balance");g.add ("SYNC","Sync amt");g.add ("SYNCENABLE","Sync");
+                g.add ("NOISELEVEL","Noise");
+            }
+            if (i==3)
+            {
+                g.add ("SUBOSCLEVEL","Level");g.add ("OSC3ENABLE","Osc 3");
+                g.add ("PANORAMA","Pan");g.add ("MASTERLEVEL","Master");
+            }
+        }
+        auto& filters=page ("Filters");
+        for (int i=1;i<=2;++i)
+        {
+            const auto suffix = i==1 ? String() : String("2");
+            filters.row(1);
+            auto& f=filters.group ("Filter "+String(i));
+            f.add ("FILTER"+String(i)+"ENABLE","Enabled");
+            f.add ("FILTER"+suffix+"TYPE","Mode",1.1f);f.add ("FILTER"+suffix+"SLOPE","Slope",1.1f);
+            f.add ("CUTOFF"+suffix,"Cutoff"); f.add ("RESONANCE"+suffix,"Resonance");
+            if (i==1) {f.add ("FILTERENVAMOUNT","Env amount");f.add ("KEYFOLLOW","Key follow");}
+            else {f.add ("FILTERBALANCE","Balance");f.add ("FILTERBYPASS","Bypass all",1.25f);}
+        }
+        filters.row(1);
+        auto& fm=filters.group ("Frequency modulation");
+        fm.add ("FMENABLE","Enabled");fm.add ("FMAMOUNT","Depth");
+        auto& ring=filters.group ("Ring modulation");
+        ring.add ("RINGMODENABLE","Enabled");ring.add ("RINGMOD","Mix");
 
-            drawHeader ("Graphic EQ Response",
-                        juce::String (activeBandCount) + " bands | "
-                        + parameterValueText (audioProcessor.apvts, "INPUTGAIN") + " in | "
-                        + parameterValueText (audioProcessor.apvts, "OUTPUTGAIN") + " out");
+        auto& env=page ("Envelopes");
+        env.row(1);envelope(env,"AMP","Amplitude");
+        env.row(1);envelope(env,"FILT","Filter");
+        env.row(1);
+        auto& depth=env.group("Contour");
+        depth.add ("LOGENV","Log ADSR");
+        depth.add ("ENVCURVE","Curve");depth.add ("FILTERENVAMOUNT","Env amount");depth.add ("OSCGATE","Note gate");
+        depth.add ("OSCFULLNOTE","Full note",1.12f);
+        depth.add ("CUTOFF","Cutoff 1");depth.add ("CUTOFF2","Cutoff 2");depth.add ("MASTERLEVEL","Master");
+
+        auto& lfos=page ("LFOs");
+        for(int i=1;i<=3;++i)
+        {
+            auto l="LFO"+String(i);
+            lfos.row (1);
+            auto& g=lfos.group ("LFO "+String(i));
+            g.add (l+"ENABLE","Enabled");g.add (l+"ENVMODE","Retrigger");
+            g.add (l+"SHAPE","Shape",1.3f);g.add (i==3?"RHYTHMGATE_RATE":l+"RATE","Rate");
+            g.add (l+"DEST","Destination",1.3f);g.add (l+"ASSIGNDEST","Assign",1.5f);g.add (l+"AMOUNT","Amount");
+            if(i==1)g.add ("LFO1PITCH","Pitch");
+            if(i==2)g.add ("LFO2FILTER","Filter");
+            if(i==3)g.add ("RHYTHMGATE_DEPTH","Gate");
+        }
+
+        auto& matrix=page ("Matrix");
+        for(int i=1;i<=6;++i)
+        {
+            auto id="MATRIX"+String (i);
+            matrix.row(1);
+            auto& g=matrix.group ("");
+            g.add (id+"SOURCE","Source "+String (i),1.7f);
+            for(int j=1;j<=3;++j)
+            {
+                g.add (id+"DEST"+String (j),"Destination "+String (j),1.75f);
+                g.add (id+"AMOUNT"+String (j),"Depth");
+            }
+        }
+        auto& fx=page("Effects");
+        fx.row(1);
+        auto& insert=fx.group ("Insert");
+        insert.add ("FXTYPE","Algorithm",1.55f);insert.add ("SATURATIONTYPE","Saturation",1.35f);
+        insert.add ("FXMIX","Mix");insert.add ("FXINTENSITY","Depth");insert.add ("FXRATE","Rate");
+        insert.add ("FXCOLOUR","Colour");insert.add ("FXSPREAD","Spread");
+        fx.row(1);
+        auto& echo=fx.group ("Delay");
+        echo.add ("DELAYSEND","Send");echo.add ("DELAYTIME","Time");echo.add ("DELAYFEEDBACK","Feedback");
+        auto& room=fx.group ("Reverb");
+        room.add ("REVERBMIX","Mix");room.add ("REVERBTIME","Length");room.add ("REVERBDAMP","Damping");
+        fx.row(1);
+        for(auto band:{"Low","Mid","High"})
+        {
+            auto id=String (band).toUpperCase()+"EQ";
+            auto& eq=fx.group (String(band)+" EQ");
+            eq.add (id+"FREQ","Frequency");eq.add (id+"GAIN","Gain");eq.add (id+"Q","Q");
+        }
+        fx.row(1);
+        fx.group("").addDisplay();
+        auto& arp=page("Arpeggiator");
+        arp.row (1);
+        auto& sequence=arp.group ("Pattern");
+        sequence.add ("ARPENABLE","Arp on");
+        sequence.add ("ARPMODE","Direction");sequence.add ("ARPPATTERN","Pattern");sequence.add ("ARPOCTAVES","Octaves");
+        arp.row(1);
+        auto& timing=arp.group ("Timing");
+        timing.add ("ARPRATE","Rate");timing.add ("ARPSWING","Swing");timing.add ("ARPGATE","Gate");
+        timing.add ("RHYTHMGATE_RATE","LFO 3 rate");timing.add ("RHYTHMGATE_DEPTH","Gate depth");
+        arp.row(1);
+        auto& performance=arp.group ("Performance");
+        performance.add ("MONOENABLE","Mono"); performance.add ("PORTAMENTO","Glide");
+        performance.add ("OSC1SEMITONE","Osc 1 pitch");performance.add ("OSC2SEMITONE","Osc 2 pitch");
+        performance.add ("OSC3SEMITONE","Osc 3 pitch");performance.add ("MASTERLEVEL","Master");
+        auto& vox = page ("Vocal");
+        vox.row (1); auto& v0 = vox.group ("Vocal tract");
+        v0.add ("VXON", "Enabled");
+        v0.add ("VXMIX", "Mix");
+        v0.add ("VXMODE", "Mode", 1.35f);
+        v0.add ("VXVOWEL", "A E I O U");
+        v0.add ("VXSHIFT", "Shift st");
+        v0.add ("VXQ", "Focus");
+        v0.add ("VXAIR", "Breath");
+        v0.add ("VXGRIT", "Grit");
+        vox.row (1); auto& v1 = vox.group ("Manual formants and levels");
+        v1.add ("VXF1", "F1 Hz");
+        v1.add ("VXG1", "F1 dB");
+        v1.add ("VXF2", "F2 Hz");
+        v1.add ("VXG2", "F2 dB");
+        v1.add ("VXF3", "F3 Hz");
+        v1.add ("VXG3", "F3 dB");
+        v1.add ("VXF4", "F4 Hz");
+        v1.add ("VXG4", "F4 dB");
+        vox.row (1); auto& v2 = vox.group ("Notch and presence EQ",5);
+        v2.add ("VXNF", "Notch Hz");
+        v2.add ("VXNQ", "Notch Q");
+        v2.add ("VXND", "Depth");
+        v2.add ("VXPF", "Air Hz");
+        v2.add ("VXPG", "Air dB");
+        vox.group("",7).addDisplay(true);
+        vox.row (1); auto& v3 = vox.group ("Syllable envelope");
+        v3.add ("VXT", "Time ms");
+        v3.add ("VXSHAPE", "Shape", 1.35f);
+        v3.add ("VXMOD", "Motion");
+        v3.add ("VXPUSH", "Accent dB");
+        addChildComponent (hold);
+        hold.setToggleState (p.isArpHoldEnabled(),dontSendNotification);
+        hold.onClick=[this]{hold.setToggleState (p.toggleArpHold(),dontSendNotification);};
+        addAndMakeVisible (random);
+        random.setTooltip ("Choose another preset at random");
+        random.onClick=[this]
+        {
+            if (preset.getNumItems()>1)
+                step (1+Random::getSystemRandom().nextInt(preset.getNumItems()-1));
+        };
+    }
+
+    void layoutKeys()
+    {
+        if (!keyboard) return;
+        auto area=footer;
+        auto nav=area.removeFromLeft (90);
+        nav.removeFromRight (10);
+        lower.setBounds (nav.getX(), nav.getCentreY()-1,37,30);
+        upper.setBounds (nav.getX()+42,nav.getCentreY()-1,37,30);
+        lower.setEnabled (octave>0); upper.setEnabled (octave<5);
+        keyboard->setAvailableRange (octave*12,octave*12+60);
+        keyboard->setKeyWidth ((float)area.getWidth()/36.0f);
+        keyboard->setLowestVisibleKey (octave*12);
+        keyboard->setBounds (area);
+        repaint (footer);
+    }
+
+    void resized() override
+    {
+        auto area=getLocalBounds();
+        if (area.isEmpty()) return;
+        header=area.removeFromTop (69);
+        auto h=header.reduced (18,0);
+        meter=h.removeFromRight (66).withSizeKeepingCentre (66,17);
+        h.removeFromRight (10);
+        listen.setBounds (h.removeFromRight (102).withSizeKeepingCentre (102,36));
+        h.removeFromRight (8);
+        if (!vec)
+        {
+            panic.setBounds (h.removeFromRight (55).withSizeKeepingCentre (55,36));
+            h.removeFromRight (16);
+        }
+        bypassAutomation.setBounds(h.removeFromRight(148).withSizeKeepingCentre(148,36));
+        h.removeFromRight(8);
+        brand=h.removeFromLeft (jmin (260,roundToInt (getWidth()*.22f)));
+        patch=h.withSizeKeepingCentre (h.getWidth(),38);
+        if (!vec)
+        {
+            prev.setBounds (patch.removeFromLeft (35)); patch.removeFromLeft (5);
+            next.setBounds (patch.removeFromRight (35)); patch.removeFromRight (5);
+            preset.setBounds (patch);
+        }
+        if (vec && kitWatch)
+            preset.setBounds (patch.removeFromLeft (jmin (205,patch.getWidth() * 3 / 5)));
+        if (!vec && !drum)
+        {
+            auto bar=area.removeFromTop (39).reduced (12,0);
+            const int tabWidth = jmin (110,(bar.getWidth()-(virus ? 332 : 0))/tabs.size());
+            for(auto* tab:tabs) tab->setBounds (bar.removeFromLeft (tabWidth));
+            if (virus)
+            {
+                for (auto* button : oscSelect)
+                    button->setBounds (bar.removeFromLeft (54).withSizeKeepingCentre (51,29));
+                random.setBounds (bar.removeFromRight (81).withSizeKeepingCentre (81,29));
+                bar.removeFromRight (6);
+                hold.setBounds (bar.removeFromRight (78).withSizeKeepingCentre (78,29));
+            }
+        }
+        area=area.reduced (14,12);
+        if (vec)
+        {
+            auto tools=area.removeFromBottom (137);
+            auto dials=tools.removeFromRight (roundToInt (getWidth()*.56f));
+            for(auto* group:padControls)group->setBounds (dials);
+            if (kickDials)kickDials->setBounds (dials);
+            tools.removeFromRight (10);inspector=tools;
+            kickPage.setBounds (tools.reduced (17,10).removeFromTop (28).removeFromRight (123));
+            auto nav=tools.reduced (17,12).removeFromBottom (36);
+            prev.setBounds (nav.removeFromLeft (40)); nav.removeFromLeft (6);
+            next.setBounds (nav.removeFromLeft (40));
+            browse.setBounds (nav.removeFromRight (144));
+            area.removeFromBottom (10);
+            if (library) library->setBounds (area);
+            for(int i=0;i<24;++i)
+            {
+                auto r=cell (area,i%6,6,8);
+                const int y=(area.getHeight()+8)*(i/6)/4;
+                const int bottom=(area.getHeight()+8)*(i/6+1)/4-8;
+                r=r.withY (area.getY()+y).withHeight (bottom-y);
+                if(i<pads.size()) pads[i]->setBounds (r);
+                else {panic.setButtonText ("Stop all pads");panic.setBounds (r);}
+            }
         }
         else
         {
-            const auto modeIndex = choiceIndex ("PARAMETRICEQMODE", 1);
-            const auto activeBandCount = parametricEqBandCountForModeIndex (modeIndex);
-            for (int bandIndex = 0; bandIndex < activeBandCount; ++bandIndex)
-            {
-                const auto suffix = juce::String (bandIndex + 1);
-                const auto frequency = actualValue ("PARAMEQFREQ" + suffix, 1000.0f);
-                const auto gainDb = actualValue ("PARAMEQGAIN" + suffix, 0.0f);
-                const auto q = actualValue ("PARAMEQQ" + suffix, 1.0f);
-                coefficients.push_back (makeParametricEqPreviewCoefficient (frequency, q, gainDb, sampleRate));
-                nodes.push_back ({ frequency, gainDb });
-            }
-
-            drawHeader ("Parametric EQ Response",
-                        juce::String (activeBandCount) + " bands | "
-                        + parameterValueText (audioProcessor.apvts, "INPUTGAIN") + " in | "
-                        + parameterValueText (audioProcessor.apvts, "OUTPUTGAIN") + " out");
+            footer=area.removeFromBottom (drum ? 50 : 73);
+            area.removeFromBottom (12);
+            if(drum)
+                for(int i=0;i<pads.size();++i) pads[i]->setBounds (cell (footer,i,pads.size(),5));
+            else layoutKeys();
+            for(auto* pg:pages)pg->setBounds (area);
         }
-
-        for (int pointIndex = 0; pointIndex <= 160; ++pointIndex)
-        {
-            const auto xNorm = static_cast<float> (pointIndex) / 160.0f;
-            const auto frequency = std::exp (std::log (40.0f) + xNorm * (std::log (16000.0f) - std::log (40.0f)));
-            double magnitude = 1.0;
-            for (const auto& coefficient : coefficients)
-                magnitude *= coefficient->getMagnitudeForFrequency (frequency, sampleRate);
-
-            const auto responseDb = juce::jlimit (-18.0f,
-                                                  18.0f,
-                                                  static_cast<float> (juce::Decibels::gainToDecibels (static_cast<float> (magnitude), -18.0f)));
-            const auto point = plotPoint (eqPlot, xNorm, normalizedRange (responseDb, -18.0f, 18.0f));
-            if (pointIndex == 0)
-                responsePath.startNewSubPath (point);
-            else
-                responsePath.lineTo (point);
-        }
-
-        drawAnalyzerTrace (eqPlot, false, theme.text.withAlpha (0.36f), 1.1f);
-        drawAnalyzerTrace (eqPlot, true, secondary.withAlpha (0.88f), 1.35f);
-        g.setColour (primary.withAlpha (0.94f));
-        g.strokePath (responsePath, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        const auto zeroY = juce::jmap (0.5f, eqPlot.getBottom(), eqPlot.getY());
-        for (const auto& [frequency, gainDb] : nodes)
-        {
-            const auto x = juce::jmap (logFrequencyNorm (frequency), eqPlot.getX(), eqPlot.getRight());
-            const auto y = juce::jmap (normalizedRange (gainDb, -18.0f, 18.0f), eqPlot.getBottom(), eqPlot.getY());
-            g.setColour (secondary.withAlpha (0.2f));
-            g.drawLine (x, zeroY, x, y, 1.0f);
-
-            g.setColour (primary.withAlpha (0.92f));
-            g.fillEllipse (x - 4.0f, y - 4.0f, 8.0f, 8.0f);
-            g.setColour (theme.background.withAlpha (0.7f));
-            g.drawEllipse (x - 4.0f, y - 4.0f, 8.0f, 8.0f, 1.0f);
-        }
-
-        auto inputStrip = spectrogramArea.removeFromTop (spectrogramArea.getHeight() * 0.5f - 4.0f);
-        spectrogramArea.removeFromTop (8.0f);
-        auto outputStrip = spectrogramArea;
-        drawEqSpectrogram (inputStrip, eqInputHistory, "Input", theme.text.interpolatedWith (theme.panelEdge, 0.35f));
-        drawEqSpectrogram (outputStrip, eqOutputHistory, "Output", primary);
-        return;
     }
 
-    if (name.contains ("delay"))
+    void paint (Graphics& g) override
     {
-        const auto syncEnabled = choiceIndex ("TIMEMODE", 0) > 0;
-        const auto timeLeft = actualValue ("DELAYTIME", 0.38f);
-        const auto timeRight = actualValue ("DELAYTIMERIGHT", 0.52f);
-        const auto feedbackLeft = clamp01 (actualValue ("DELAYFEEDBACK", 0.42f));
-        const auto feedbackRight = clamp01 (actualValue ("DELAYFEEDBACKRIGHT", 0.36f));
-        const auto leftSpacingNorm = syncEnabled ? normalizedRange (static_cast<float> (choiceIndex ("TIMEDIV", 11)), 0.0f, 15.0f)
-                                                 : normalizedRange (timeLeft, 0.05f, 1.2f);
-        const auto rightSpacingNorm = syncEnabled ? normalizedRange (static_cast<float> (choiceIndex ("DELAYDIVRIGHT", 10)), 0.0f, 15.0f)
-                                                  : normalizedRange (timeRight, 0.05f, 1.2f);
-        const auto cutoffLeft = actualValue ("DELAYCUTOFFLEFT", 8500.0f);
-        const auto cutoffRight = actualValue ("DELAYCUTOFFRIGHT", 6200.0f);
-        const auto summary = syncEnabled
-                                 ? ("Host sync " + choiceText ("TIMEDIV", "1/8") + " / " + choiceText ("DELAYDIVRIGHT", "1/16"))
-                                 : (juce::String (juce::roundToInt (timeLeft * 1000.0f)) + " ms / "
-                                    + juce::String (juce::roundToInt (timeRight * 1000.0f)) + " ms");
-        drawHeader ("Delay Tap Map", summary);
-        drawGrid (plot, 8, 4, false);
-
-        auto lanes = plot.reduced (14.0f, 12.0f);
-        auto topLane = lanes.removeFromTop (lanes.getHeight() * 0.5f - 6.0f);
-        lanes.removeFromTop (12.0f);
-        auto bottomLane = lanes;
-
-        const auto drawDelayLane = [&] (juce::Rectangle<float> lane,
-                                        const juce::String& laneLabel,
-                                        juce::Colour colour,
-                                        float spacingNorm,
-                                        float feedback,
-                                        int filterMode,
-                                        float cutoffHz)
+        g.fillAll (canvas);
+        g.setColour (panel); g.fillRect (header);
+        mutagenConsole::panel (g,header,.46f);
+        auto b=brand;
+        g.setColour (lf.accent);g.fillRoundedRectangle (b.removeFromLeft(4).reduced(0,16).toFloat(),2);
+        b.removeFromLeft (12);
+        drawCaption (g,b.removeFromTop(27).translated(0,5),"M U T A G E N",12,lf.accent,Justification::centredLeft,true);
+        drawCaption (g,b.translated(0,-5),name,23,ink,Justification::centredLeft,true);
+        for(int ch=0;ch<2;++ch)
         {
-            auto labelArea = lane.removeFromLeft (28.0f);
-            g.setFont (juce::Font (9.8f, juce::Font::bold));
-            g.setColour (hintColour);
-            g.drawFittedText (laneLabel, labelArea.toNearestInt(), juce::Justification::centredLeft, 1);
-
-            const auto baselineY = lane.getBottom() - 8.0f;
-            g.setColour (theme.text.withAlpha (0.18f));
-            g.drawLine (lane.getX(), baselineY, lane.getRight(), baselineY, 1.0f);
-
-            const auto spacing = juce::jmap (spacingNorm, lane.getWidth() * 0.1f, lane.getWidth() * 0.32f);
-            float previousX = lane.getX();
-            float previousY = baselineY;
-            bool havePrevious = false;
-
-            for (int tapIndex = 0; tapIndex < 7; ++tapIndex)
-            {
-                const auto x = lane.getX() + spacing * static_cast<float> (tapIndex + 1);
-                if (x > lane.getRight() - 82.0f)
-                    break;
-
-                const auto amplitude = std::pow (feedback, static_cast<float> (tapIndex + 1));
-                const auto tipY = baselineY - lane.getHeight() * (0.14f + amplitude * 0.58f);
-
-                g.setColour (colour.withAlpha (0.36f + amplitude * 0.42f));
-                g.drawLine (x, baselineY, x, tipY, 2.0f);
-                g.drawLine (x, tipY, juce::jmin (lane.getRight() - 82.0f, x + spacing * 0.48f), baselineY, 1.2f);
-                g.fillEllipse (x - 2.4f, tipY - 2.4f, 4.8f, 4.8f);
-
-                if (havePrevious)
-                    g.drawLine (previousX, previousY, x, tipY, 1.4f);
-
-                previousX = x;
-                previousY = tipY;
-                havePrevious = true;
-            }
-
-            auto filterArea = juce::Rectangle<float> (lane.getRight() - 74.0f, lane.getY() + 2.0f, 70.0f, lane.getHeight() - 4.0f);
-            g.setColour (theme.panel.withAlpha (0.42f));
-            g.fillRoundedRectangle (filterArea, 8.0f);
-            g.setColour (theme.panelEdge.withAlpha (0.5f));
-            g.drawRoundedRectangle (filterArea, 8.0f, 0.9f);
-
-            auto filterGraph = filterArea.reduced (8.0f, 8.0f);
-            const auto cutoffNorm = logFrequencyNorm (cutoffHz, 80.0f, 18000.0f);
-            const auto cutX = juce::jmap (cutoffNorm, filterGraph.getX() + 6.0f, filterGraph.getRight() - 4.0f);
-            juce::Path filterPath;
-
-            if (filterMode == 1)
-            {
-                filterPath.startNewSubPath (filterGraph.getX(), filterGraph.getY() + 3.0f);
-                filterPath.lineTo (cutX, filterGraph.getY() + 3.0f);
-                filterPath.quadraticTo (cutX + 6.0f, filterGraph.getY() + 3.0f, filterGraph.getRight(), filterGraph.getBottom() - 2.0f);
-            }
-            else if (filterMode == 2)
-            {
-                filterPath.startNewSubPath (filterGraph.getX(), filterGraph.getBottom() - 2.0f);
-                filterPath.lineTo (cutX, filterGraph.getBottom() - 2.0f);
-                filterPath.quadraticTo (cutX + 6.0f, filterGraph.getBottom() - 2.0f, filterGraph.getRight(), filterGraph.getY() + 3.0f);
-            }
-            else
-            {
-                filterPath.startNewSubPath (filterGraph.getX(), filterGraph.getCentreY());
-                filterPath.lineTo (filterGraph.getRight(), filterGraph.getCentreY());
-            }
-
-            g.setColour (colour.withAlpha (0.84f));
-            g.strokePath (filterPath, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-            g.setFont (juce::Font (8.6f, juce::Font::bold));
-            g.setColour (hintColour);
-            g.drawFittedText (choiceText (laneLabel == "L" ? "DELAYFILTERLEFT" : "DELAYFILTERRIGHT", "Off").toUpperCase(),
-                              filterArea.removeFromBottom (10.0f).toNearestInt(),
-                              juce::Justification::centred, 1, 0.7f);
-        };
-
-        drawDelayLane (topLane, "L", primary, leftSpacingNorm, feedbackLeft, choiceIndex ("DELAYFILTERLEFT", 0), cutoffLeft);
-        drawDelayLane (bottomLane, "R", secondary, rightSpacingNorm, feedbackRight, choiceIndex ("DELAYFILTERRIGHT", 0), cutoffRight);
-        return;
+            auto line=meter.withHeight(6).translated(0,11*ch).toFloat();
+            g.setColour(dark);g.fillRoundedRectangle(line,2.f);
+            g.setColour(level[ch]>=1 ? Colour(0xfffa836f):lf.accent);
+            g.fillRoundedRectangle(line.withWidth(line.getWidth()*jlimit(0.f,1.f,1+Decibels::gainToDecibels(level[ch])/54.f)),2.f);
+        }
+        if(vec && !pads.isEmpty())
+        {
+            const auto group = preset.getSelectedId() > 1 && ! sampleBank.endsWith ("fallback")
+                             ? (patch.getWidth() < 165 ? "23 pads" : "23 pads   /   MIDI 36-58") : sampleBank;
+            drawCaption (g,patch,group,15,muted,Justification::centred,true);
+            sheet(g,inspector,panel,edge);
+            mutagenConsole::panel (g,inspector);
+            auto r=inspector.reduced(17,12);
+            auto nav=r.removeFromBottom(36);nav.removeFromLeft(100);
+            nav.removeFromRight (148);
+            drawCaption (g,nav,p.getExternalPadState (selectedPad).personalSlot > 0 ? sampleBank
+                                : (prev.isEnabled() || next.isEnabled() ? "Change sample" : "Single sample"),15,muted);
+            drawCaption (g,r.removeFromTop(26).withTrimmedRight(selectedPad==0?128:0),pads[selectedPad]->title+"     "+pads[selectedPad]->note,16,lf.accent,Justification::centredLeft,true);
+            drawCaption (g,r.translated(0,-4),sampleName,19,ink,Justification::centredLeft,true);
+        }
+        if(keyboard)drawCaption (g,footer.withWidth(79).withHeight(34),"Octave "+String(octave-2),14,muted,Justification::centred,true);
     }
 
-    if (name.contains ("reverb"))
+    void updateFrame()
     {
-        const auto syncEnabled = choiceIndex ("TIMEMODE", 0) > 0;
-        const auto timeNorm = syncEnabled ? normalizedRange (static_cast<float> (choiceIndex ("TIMEDIV", 2)), 0.0f, 15.0f)
-                                          : normalizedRange (actualValue ("REVERBTIME", 0.58f), 0.1f, 1.0f);
-        const auto damping = clamp01 (actualValue ("REVERBDAMP", 0.34f));
-        const auto width = clamp01 (actualValue ("FXSPREAD", 0.62f));
-        const auto mix = clamp01 (actualValue ("FXMIX", 0.3f));
-        drawHeader ("Reverb Space Map", syncEnabled ? ("Tail synced to " + choiceText ("TIMEDIV", "1/4"))
-                                                    : ("Decay " + parameterValueText (audioProcessor.apvts, "REVERBTIME")));
-        drawGrid (plot, 8, 4, true);
-
-        auto graph = plot.reduced (14.0f, 14.0f);
-        const auto centreY = graph.getCentreY();
-        const auto tailRight = juce::jmap (timeNorm, graph.getX() + graph.getWidth() * 0.36f, graph.getRight());
-        juce::Path cloud;
-
-        for (int pointIndex = 0; pointIndex <= 88; ++pointIndex)
+        if (!isShowing()) return;
+        const auto now=Time::getMillisecondCounterHiRes();
+        const auto release=std::exp(float((now-lastFrame)*(-.004763)));
+        lastFrame=now;
+        bool changed=false;
+        for(int ch=0;ch<2;++ch)
         {
-            const auto t = static_cast<float> (pointIndex) / 88.0f;
-            const auto env = std::exp (-t * juce::jmap (timeNorm, 1.2f, 5.0f));
-            const auto x = juce::jmap (t, graph.getX(), tailRight);
-            const auto body = graph.getHeight() * (0.08f + mix * 0.18f) * env;
-            const auto spread = graph.getHeight() * (0.05f + width * 0.22f) * std::pow (env, 0.76f) * (1.0f - damping * 0.3f);
-            const auto y = centreY - body - spread;
-            if (pointIndex == 0)
-                cloud.startNewSubPath (x, y);
-            else
-                cloud.lineTo (x, y);
+            const float nextPeak=jmax(level[ch]*release,p.editorPeaks[(size_t)ch].exchange(0.f));
+            changed |= nextPeak!=level[ch];
+            level[ch]=nextPeak<.001f ? 0.f : nextPeak;
         }
-
-        for (int pointIndex = 88; pointIndex >= 0; --pointIndex)
+        if(changed)repaint(meter);
+        if(isPositiveAndBelow(pageIndex,pages.size()))
         {
-            const auto t = static_cast<float> (pointIndex) / 88.0f;
-            const auto env = std::exp (-t * juce::jmap (timeNorm, 1.2f, 5.0f));
-            const auto x = juce::jmap (t, graph.getX(), tailRight);
-            const auto body = graph.getHeight() * (0.08f + mix * 0.18f) * env;
-            const auto spread = graph.getHeight() * (0.05f + width * 0.22f) * std::pow (env, 0.76f) * (1.0f - damping * 0.3f);
-            cloud.lineTo (x, centreY + body + spread);
-        }
-        cloud.closeSubPath();
-
-        g.setColour (theme.accentGlow.withAlpha (0.18f + mix * 0.22f));
-        g.fillPath (cloud);
-        g.setColour (primary.withAlpha (0.9f));
-        g.strokePath (cloud, juce::PathStrokeType (1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        for (int reflection = 0; reflection < 11; ++reflection)
-        {
-            const auto seed = static_cast<float> (reflection + 1);
-            const auto x = graph.getX() + 12.0f + seed * 18.0f;
-            const auto widthOffset = std::sin (seed * 1.7f) * graph.getHeight() * (0.05f + width * 0.08f);
-            const auto amp = (0.18f + mix * 0.32f) * std::pow (0.84f, seed);
-            g.setColour (secondary.withAlpha (0.18f + amp));
-            g.fillEllipse (x, centreY + widthOffset - amp * 22.0f, 4.0f + amp * 6.0f, 4.0f + amp * 6.0f);
-        }
-
-        g.setColour (theme.text.withAlpha (0.24f));
-        g.drawLine (tailRight, graph.getY() + 4.0f, tailRight, graph.getBottom() - 4.0f, 1.0f);
-        return;
-    }
-
-    if (name.contains ("chorus"))
-    {
-        const auto syncEnabled = choiceIndex ("TIMEMODE", 0) > 0;
-        const auto rateNorm = syncEnabled ? normalizedRange (static_cast<float> (choiceIndex ("TIMEDIV", 2)), 0.0f, 15.0f)
-                                          : normalizedRange (actualValue ("FXRATE", 0.55f), 0.02f, 12.0f);
-        const auto depth = clamp01 (actualValue ("FXINTENSITY", 0.36f));
-        const auto colour = clamp01 (actualValue ("FXCOLOUR", 0.56f));
-        const auto spread = clamp01 (actualValue ("FXSPREAD", 0.52f));
-        const auto voiceCount = juce::jlimit (3, 6, 3 + juce::roundToInt (spread * 3.0f));
-        drawHeader ("Chorus Voice Field", syncEnabled ? ("Synced " + choiceText ("TIMEDIV", "1/4"))
-                                                      : (parameterValueText (audioProcessor.apvts, "FXRATE")
-                                                         + " | " + juce::String (voiceCount) + " lanes"));
-        drawGrid (plot, 10, 4, true);
-
-        auto graph = plot.reduced (14.0f, 14.0f);
-        const auto amplitude = graph.getHeight() * (0.08f + depth * 0.18f);
-        const auto laneSpread = graph.getHeight() * (0.04f + spread * 0.2f);
-        const auto cycles = 1.2f + rateNorm * 2.6f;
-
-        for (int voiceIndex = 0; voiceIndex < voiceCount; ++voiceIndex)
-        {
-            const auto voiceMix = voiceCount <= 1 ? 0.0f : static_cast<float> (voiceIndex) / static_cast<float> (voiceCount - 1);
-            const auto laneOffset = juce::jmap (voiceMix, -laneSpread, laneSpread);
-            const auto phase = nowSeconds * (0.45f + rateNorm * 1.5f)
-                               + voiceMix * (0.22f + spread * 0.28f)
-                               + colour * 0.18f;
-            juce::Path voicePath;
-
-            for (int pointIndex = 0; pointIndex <= 96; ++pointIndex)
+            for(auto* group:pages[pageIndex]->groups)
             {
-                const auto xNorm = static_cast<float> (pointIndex) / 96.0f;
-                const auto x = juce::jmap (xNorm, graph.getX(), graph.getRight());
-                const auto y = graph.getCentreY()
-                               + laneOffset
-                               + std::sin ((xNorm * cycles + phase) * juce::MathConstants<float>::twoPi) * amplitude;
-
-                if (pointIndex == 0)
-                    voicePath.startNewSubPath (x, y);
-                else
-                    voicePath.lineTo (x, y);
-            }
-
-            const auto voiceColour = primary.interpolatedWith (secondary, voiceMix).withAlpha (0.34f + voiceMix * 0.28f);
-            g.setColour (voiceColour);
-            g.strokePath (voicePath, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-            g.setColour (voiceColour.withAlpha (0.8f));
-            g.fillEllipse (graph.getRight() - 10.0f, graph.getCentreY() + laneOffset - 3.0f, 6.0f, 6.0f);
-        }
-        return;
-    }
-
-    if (name.contains ("flanger"))
-    {
-        const auto syncEnabled = choiceIndex ("TIMEMODE", 0) > 0;
-        const auto rateNorm = syncEnabled ? normalizedRange (static_cast<float> (choiceIndex ("TIMEDIV", 1)), 0.0f, 15.0f)
-                                          : normalizedRange (actualValue ("FXRATE", 0.48f), 0.02f, 12.0f);
-        const auto depth = clamp01 (actualValue ("FXINTENSITY", 0.42f));
-        const auto colour = clamp01 (actualValue ("FXCOLOUR", 0.52f));
-        const auto spread = clamp01 (actualValue ("FXSPREAD", 0.58f));
-        drawHeader ("Flanger Comb Sweep", syncEnabled ? ("Synced " + choiceText ("TIMEDIV", "1/8"))
-                                                      : (parameterValueText (audioProcessor.apvts, "FXRATE")
-                                                         + " | " + parameterValueText (audioProcessor.apvts, "FXCOLOUR")));
-
-        auto graph = plot.reduced (14.0f, 12.0f);
-        auto sweepArea = graph.removeFromTop (graph.getHeight() * 0.28f);
-        graph.removeFromTop (10.0f);
-        drawGrid (graph, 10, 4, true);
-
-        juce::Path sweepPath;
-        const auto sweepCycles = 1.0f + rateNorm * 2.2f;
-        for (int pointIndex = 0; pointIndex <= 80; ++pointIndex)
-        {
-            const auto xNorm = static_cast<float> (pointIndex) / 80.0f;
-            const auto x = juce::jmap (xNorm, sweepArea.getX(), sweepArea.getRight());
-            const auto y = sweepArea.getCentreY()
-                           + std::sin ((xNorm * sweepCycles + nowSeconds * (0.5f + rateNorm)) * juce::MathConstants<float>::twoPi)
-                                 * sweepArea.getHeight() * (0.12f + depth * 0.22f);
-            if (pointIndex == 0)
-                sweepPath.startNewSubPath (x, y);
-            else
-                sweepPath.lineTo (x, y);
-        }
-        g.setColour (secondary.withAlpha (0.84f));
-        g.strokePath (sweepPath, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        juce::Path combPath;
-        const auto teeth = 4.0f + colour * 8.0f;
-        const auto depthPixels = graph.getHeight() * (0.12f + depth * 0.24f);
-        for (int pointIndex = 0; pointIndex <= 120; ++pointIndex)
-        {
-            const auto xNorm = static_cast<float> (pointIndex) / 120.0f;
-            const auto x = juce::jmap (xNorm, graph.getX(), graph.getRight());
-            const auto response = std::sin ((xNorm * teeth + nowSeconds * (0.34f + rateNorm * 0.9f)) * juce::MathConstants<float>::twoPi)
-                                  + 0.35f * std::sin ((xNorm * teeth * 2.0f) * juce::MathConstants<float>::twoPi);
-            const auto y = graph.getCentreY() + response * depthPixels * (0.6f + spread * 0.45f);
-            if (pointIndex == 0)
-                combPath.startNewSubPath (x, y);
-            else
-                combPath.lineTo (x, y);
-        }
-        g.setColour (primary.withAlpha (0.88f));
-        g.strokePath (combPath, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        return;
-    }
-
-    if (name.contains ("phaser"))
-    {
-        const auto syncEnabled = choiceIndex ("TIMEMODE", 0) > 0;
-        const auto rateNorm = syncEnabled ? normalizedRange (static_cast<float> (choiceIndex ("TIMEDIV", 3)), 0.0f, 15.0f)
-                                          : normalizedRange (actualValue ("FXRATE", 0.42f), 0.02f, 12.0f);
-        const auto depth = clamp01 (actualValue ("FXINTENSITY", 0.38f));
-        const auto colour = clamp01 (actualValue ("FXCOLOUR", 0.5f));
-        const auto spread = clamp01 (actualValue ("FXSPREAD", 0.44f));
-        const auto notchCount = juce::jlimit (4, 8, 4 + juce::roundToInt (depth * 4.0f));
-        drawHeader ("Phaser Notch Sweep", syncEnabled ? ("Synced " + choiceText ("TIMEDIV", "1/2"))
-                                                      : (parameterValueText (audioProcessor.apvts, "FXRATE")
-                                                         + " | " + juce::String (notchCount) + " notches"));
-        drawGrid (plot, 10, 5, true);
-
-        auto graph = plot.reduced (14.0f, 14.0f);
-        const auto buildPhaserPath = [&] (float stereoOffset, juce::Colour colourTint)
-        {
-            juce::Path response;
-            for (int pointIndex = 0; pointIndex <= 132; ++pointIndex)
-            {
-                const auto xNorm = static_cast<float> (pointIndex) / 132.0f;
-                auto yNorm = 0.54f;
-
-                for (int notchIndex = 0; notchIndex < notchCount; ++notchIndex)
-                {
-                    const auto base = 0.16f + static_cast<float> (notchIndex) * (0.66f / static_cast<float> (juce::jmax (1, notchCount - 1)));
-                    const auto animated = 0.03f * std::sin (nowSeconds * (0.8f + rateNorm * 1.7f) + notchIndex * 0.8f);
-                    const auto centre = juce::jlimit (0.06f, 0.94f, base + (colour - 0.5f) * 0.2f + stereoOffset + animated);
-                    const auto width = 0.03f + spread * 0.018f;
-                    const auto dip = std::exp (-std::pow ((xNorm - centre) / width, 2.0f));
-                    yNorm -= dip * (0.08f + depth * 0.12f);
-                }
-
-                const auto point = plotPoint (graph, xNorm, yNorm);
-                if (pointIndex == 0)
-                    response.startNewSubPath (point);
-                else
-                    response.lineTo (point);
-            }
-
-            g.setColour (colourTint);
-            g.strokePath (response, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        };
-
-        buildPhaserPath (-spread * 0.08f, primary.withAlpha (0.88f));
-        buildPhaserPath (spread * 0.08f, secondary.withAlpha (0.62f));
-        return;
-    }
-
-    if (name.contains ("overdrive") || name.contains ("distortion"))
-    {
-        const auto driveAmount = clamp01 (actualValue ("DRIVE", name.contains ("overdrive") ? 0.38f : 0.58f));
-        const auto tone = clamp01 (actualValue ("TONE", 0.52f));
-        const auto mix = clamp01 (actualValue ("FXMIX", name.contains ("overdrive") ? 0.7f : 0.78f));
-        const auto bias = clamp01 (actualValue ("FXSPREAD", 0.3f));
-        const auto inputGain = actualValue ("INPUTGAIN", 0.0f);
-        const auto outputGain = actualValue ("OUTPUTGAIN", 0.0f);
-        const auto saturationType = choiceIndex ("SATURATIONTYPE", name.contains ("overdrive") ? 0 : 2);
-        drawHeader (name.contains ("overdrive") ? "Overdrive Transfer" : "Distortion Transfer",
-                    choiceText ("SATURATIONTYPE", "Soft") + " | " + parameterValueText (audioProcessor.apvts, "TONE"));
-        drawGrid (plot, 6, 6, true);
-
-        auto graph = plot.reduced (38.0f, 16.0f);
-        const auto midX = graph.getCentreX();
-        const auto midY = graph.getCentreY();
-        g.setColour (theme.text.withAlpha (0.22f));
-        g.drawLine (graph.getX(), midY, graph.getRight(), midY, 1.0f);
-        g.drawLine (midX, graph.getY(), midX, graph.getBottom(), 1.0f);
-
-        juce::Path dryPath;
-        dryPath.startNewSubPath (graph.getX(), graph.getBottom());
-        dryPath.lineTo (graph.getRight(), graph.getY());
-        g.setColour (theme.text.withAlpha (0.18f));
-        g.strokePath (dryPath, juce::PathStrokeType (1.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        juce::Path wetPath;
-        const auto drive = name.contains ("overdrive") ? (1.4f + driveAmount * 14.0f) : (4.0f + driveAmount * 28.0f);
-        const auto asymmetry = name.contains ("distortion") ? (bias * 0.7f - 0.35f) : 0.0f;
-
-        for (int pointIndex = 0; pointIndex <= 112; ++pointIndex)
-        {
-            const auto xNorm = static_cast<float> (pointIndex) / 112.0f;
-            const auto input = juce::jmap (xNorm, -1.0f, 1.0f);
-            auto output = previewSaturate (input + asymmetry, saturationType, drive);
-            if (name.contains ("distortion"))
-                output = juce::jlimit (-1.1f, 1.1f, output * 1.08f);
-
-            const auto point = plotPoint (graph, xNorm, normalizedRange (output, -1.1f, 1.1f));
-            if (pointIndex == 0)
-                wetPath.startNewSubPath (point);
-            else
-                wetPath.lineTo (point);
-        }
-
-        g.setColour (primary.withAlpha (0.85f + mix * 0.12f));
-        g.strokePath (wetPath, juce::PathStrokeType (2.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        auto toneArea = juce::Rectangle<float> (graph.getRight() - 116.0f, graph.getY() + 6.0f, 104.0f, 42.0f);
-        g.setColour (theme.panel.withAlpha (0.36f));
-        g.fillRoundedRectangle (toneArea, 8.0f);
-        g.setColour (theme.panelEdge.withAlpha (0.42f));
-        g.drawRoundedRectangle (toneArea, 8.0f, 0.8f);
-        juce::Path tonePath;
-        const auto cutX = juce::jmap (tone, toneArea.getX() + 20.0f, toneArea.getRight() - 10.0f);
-        tonePath.startNewSubPath (toneArea.getX() + 8.0f, toneArea.getY() + 10.0f);
-        tonePath.lineTo (cutX, toneArea.getY() + 10.0f);
-        tonePath.quadraticTo (cutX + 8.0f, toneArea.getY() + 10.0f, toneArea.getRight() - 8.0f, toneArea.getBottom() - 8.0f);
-        g.setColour (secondary.withAlpha (0.82f));
-        g.strokePath (tonePath, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        drawGainRail ({ plot.getX() + 10.0f, plot.getY() + 20.0f, 8.0f, plot.getHeight() - 42.0f }, inputGain, "IN", secondary);
-        drawGainRail ({ plot.getRight() - 18.0f, plot.getY() + 20.0f, 8.0f, plot.getHeight() - 42.0f }, outputGain, "OUT", primary);
-        return;
-    }
-
-    if (name.contains ("compress"))
-    {
-        const auto threshold = actualValue ("THRESHOLD", -20.0f);
-        const auto ratio = actualValue ("RATIO", 4.0f);
-        const auto attack = actualValue ("COMPATTACK", 18.0f);
-        const auto release = actualValue ("COMPRELEASE", 140.0f);
-        const auto makeup = actualValue ("MAKEUPGAIN", 2.0f);
-        drawHeader ("Compression Curve", parameterValueText (audioProcessor.apvts, "THRESHOLD")
-                                          + " | " + parameterValueText (audioProcessor.apvts, "RATIO"));
-
-        auto graph = plot.reduced (14.0f, 12.0f);
-        auto ballisticArea = graph.removeFromBottom (graph.getHeight() * 0.26f);
-        graph.removeFromBottom (10.0f);
-        drawGrid (graph, 6, 5, true);
-
-        juce::Path dryPath;
-        dryPath.startNewSubPath (plotPoint (graph, 0.0f, 0.0f));
-        dryPath.lineTo (plotPoint (graph, 1.0f, 1.0f));
-        g.setColour (theme.text.withAlpha (0.18f));
-        g.strokePath (dryPath, juce::PathStrokeType (1.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        juce::Path wetPath;
-        for (int pointIndex = 0; pointIndex <= 120; ++pointIndex)
-        {
-            const auto xNorm = static_cast<float> (pointIndex) / 120.0f;
-            const auto inputDb = juce::jmap (xNorm, -48.0f, 6.0f);
-            auto outputDb = inputDb <= threshold ? inputDb : threshold + (inputDb - threshold) / juce::jmax (1.0f, ratio);
-            outputDb += makeup;
-            const auto point = plotPoint (graph, xNorm, normalizedRange (outputDb, -48.0f, 6.0f));
-            if (pointIndex == 0)
-                wetPath.startNewSubPath (point);
-            else
-                wetPath.lineTo (point);
-        }
-
-        g.setColour (primary.withAlpha (0.9f));
-        g.strokePath (wetPath, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-        const auto thresholdX = juce::jmap (normalizedRange (threshold, -48.0f, 6.0f), graph.getX(), graph.getRight());
-        const auto thresholdY = juce::jmap (normalizedRange (threshold + makeup, -48.0f, 6.0f), graph.getBottom(), graph.getY());
-        g.setColour (secondary.withAlpha (0.45f));
-        g.drawLine (thresholdX, graph.getY(), thresholdX, graph.getBottom(), 1.0f);
-        g.drawLine (graph.getX(), thresholdY, graph.getRight(), thresholdY, 1.0f);
-
-        drawGrid (ballisticArea, 4, 2, false);
-        juce::Path envelopePath;
-        const auto attackWidth = juce::jmap (normalizedRange (attack, 0.1f, 200.0f), ballisticArea.getWidth() * 0.12f, ballisticArea.getWidth() * 0.38f);
-        const auto releaseWidth = juce::jmap (normalizedRange (release, 5.0f, 500.0f), ballisticArea.getWidth() * 0.18f, ballisticArea.getWidth() * 0.5f);
-        const auto startX = ballisticArea.getX() + 14.0f;
-        const auto topY = ballisticArea.getY() + 10.0f;
-        const auto floorY = ballisticArea.getBottom() - 12.0f;
-        envelopePath.startNewSubPath (startX, floorY);
-        envelopePath.lineTo (startX + attackWidth, topY);
-        envelopePath.lineTo (startX + attackWidth + ballisticArea.getWidth() * 0.12f, topY);
-        envelopePath.lineTo (juce::jmin (ballisticArea.getRight() - 10.0f, startX + attackWidth + ballisticArea.getWidth() * 0.12f + releaseWidth), floorY);
-        g.setColour (secondary.withAlpha (0.78f));
-        g.strokePath (envelopePath, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        return;
-    }
-
-    if (name.contains ("amp emulator"))
-    {
-        const auto driveAmount = clamp01 (actualValue ("DRIVE", 0.42f));
-        const auto tone = clamp01 (actualValue ("TONE", 0.56f));
-        const auto presence = clamp01 (actualValue ("PRESENCE", 0.46f));
-        const auto model = choiceIndex ("AMPMODEL", 1);
-        drawHeader ("Amp Response", choiceText ("AMPMODEL", "Crunch") + " | " + choiceText ("SATURATIONTYPE", "Warm"));
-        drawGrid (plot, 8, 5, true);
-
-        auto graph = plot.reduced (14.0f, 14.0f);
-        float cabCutoff = 5400.0f;
-        float lowCut = 80.0f;
-        float midCentreHz = 950.0f;
-        float modelBumpDb = 1.2f;
-
-        switch (juce::jlimit (0, 3, model))
-        {
-            case 1:
-                cabCutoff = 4300.0f;
-                midCentreHz = 920.0f;
-                modelBumpDb = 3.0f;
-                break;
-            case 2:
-                cabCutoff = 3600.0f;
-                midCentreHz = 1180.0f;
-                modelBumpDb = 5.2f;
-                break;
-            case 3:
-                cabCutoff = 2800.0f;
-                lowCut = 45.0f;
-                midCentreHz = 220.0f;
-                modelBumpDb = 4.4f;
-                break;
-            default:
-                cabCutoff = 5400.0f;
-                midCentreHz = 720.0f;
-                modelBumpDb = 0.8f;
-                break;
-        }
-
-        const auto toneCutoff = juce::jmap (tone, 1400.0f, 7000.0f);
-        const auto presenceCutoff = juce::jmap (presence, 1800.0f, 6200.0f);
-        const auto midCentreNorm = logFrequencyNorm (midCentreHz);
-        const auto presenceNorm = logFrequencyNorm (presenceCutoff);
-
-        juce::Path responsePath;
-        for (int pointIndex = 0; pointIndex <= 132; ++pointIndex)
-        {
-            const auto xNorm = static_cast<float> (pointIndex) / 132.0f;
-            const auto frequency = std::exp (std::log (40.0f) + xNorm * (std::log (16000.0f) - std::log (40.0f)));
-            auto responseDb = 0.0f;
-            responseDb -= normalizedRange (lowCut / static_cast<float> (frequency), 0.0f, 1.0f) * 8.0f;
-            responseDb -= normalizedRange (static_cast<float> (frequency), cabCutoff, 16000.0f) * 10.0f;
-            responseDb -= normalizedRange (static_cast<float> (frequency), toneCutoff, 16000.0f) * 5.5f;
-            responseDb += std::exp (-std::pow ((xNorm - midCentreNorm) / 0.12f, 2.0f)) * (modelBumpDb + driveAmount * 4.0f);
-            responseDb += std::exp (-std::pow ((xNorm - presenceNorm) / 0.08f, 2.0f)) * (0.7f + presence * 6.0f);
-
-            if (model == 0)
-                responseDb -= std::exp (-std::pow ((xNorm - logFrequencyNorm (700.0f)) / 0.14f, 2.0f)) * 1.6f;
-            if (model == 3)
-                responseDb += std::exp (-std::pow ((xNorm - logFrequencyNorm (110.0f)) / 0.12f, 2.0f)) * 3.0f;
-
-            const auto point = plotPoint (graph, xNorm, normalizedRange (responseDb, -14.0f, 10.0f));
-            if (pointIndex == 0)
-                responsePath.startNewSubPath (point);
-            else
-                responsePath.lineTo (point);
-        }
-
-        g.setColour (primary.withAlpha (0.9f));
-        g.strokePath (responsePath, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        return;
-    }
-
-    if (name.contains ("bit crusher"))
-    {
-        const auto bits = juce::jlimit (2, 16, juce::roundToInt (actualValue ("BITDEPTH", 8.0f)));
-        const auto sampleReduce = juce::jlimit (1, 32, juce::roundToInt (actualValue ("SAMPLEREDUCE", 6.0f)));
-        drawHeader ("Resolution + Sample Hold", juce::String (bits) + "-bit | hold x" + juce::String (sampleReduce));
-
-        auto graph = plot.reduced (14.0f, 12.0f);
-        auto transferArea = graph.removeFromLeft (graph.getWidth() * 0.42f);
-        graph.removeFromLeft (12.0f);
-        auto holdArea = graph;
-        drawGrid (transferArea, 4, 4, true);
-        drawGrid (holdArea, 8, 4, true);
-
-        juce::Path transferPath;
-        const auto visualLevels = juce::jlimit (4, 18, juce::roundToInt (juce::jmap (static_cast<float> (bits), 2.0f, 16.0f, 4.0f, 18.0f)));
-        for (int levelIndex = 0; levelIndex < visualLevels; ++levelIndex)
-        {
-            const auto x0 = static_cast<float> (levelIndex) / static_cast<float> (visualLevels);
-            const auto x1 = static_cast<float> (levelIndex + 1) / static_cast<float> (visualLevels);
-            const auto y = static_cast<float> (juce::roundToInt (x0 * (visualLevels - 1))) / static_cast<float> (visualLevels - 1);
-            const auto p0 = plotPoint (transferArea, x0, y);
-            const auto p1 = plotPoint (transferArea, x1, y);
-
-            if (levelIndex == 0)
-                transferPath.startNewSubPath (p0);
-            else
-                transferPath.lineTo (p0);
-
-            transferPath.lineTo (p1);
-        }
-        g.setColour (primary.withAlpha (0.9f));
-        g.strokePath (transferPath, juce::PathStrokeType (1.8f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
-
-        juce::Path dryWave;
-        juce::Path crushedWave;
-        const auto holdSteps = juce::jmax (1, juce::roundToInt (juce::jmap (static_cast<float> (sampleReduce), 1.0f, 32.0f, 1.0f, 8.0f)));
-        float heldValue = 0.0f;
-        for (int pointIndex = 0; pointIndex <= 120; ++pointIndex)
-        {
-            const auto xNorm = static_cast<float> (pointIndex) / 120.0f;
-            const auto smoothValue = std::sin ((xNorm * 2.4f) * juce::MathConstants<float>::twoPi);
-            if (pointIndex % holdSteps == 0)
-                heldValue = std::round (smoothValue * static_cast<float> (visualLevels / 2)) / static_cast<float> (visualLevels / 2);
-
-            const auto dryPoint = plotPoint (holdArea, xNorm, normalizedRange (smoothValue, -1.0f, 1.0f));
-            const auto crushedPoint = plotPoint (holdArea, xNorm, normalizedRange (heldValue, -1.0f, 1.0f));
-
-            if (pointIndex == 0)
-            {
-                dryWave.startNewSubPath (dryPoint);
-                crushedWave.startNewSubPath (crushedPoint);
-            }
-            else
-            {
-                dryWave.lineTo (dryPoint);
-                crushedWave.lineTo (crushedPoint);
+                if(group->curve)group->curve->refresh();
+                if(group->display)group->display->refresh();
             }
         }
-        g.setColour (theme.text.withAlpha (0.18f));
-        g.strokePath (dryWave, juce::PathStrokeType (1.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.setColour (secondary.withAlpha (0.84f));
-        g.strokePath (crushedWave, juce::PathStrokeType (1.9f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
-        return;
+        for(auto* button:pads)button->tick(now);
+        if(vec && now-lastSamples>=250.) {lastSamples=now; updateSamples();}
     }
 
-    if (name.contains ("rhythm gate"))
-    {
-        const auto syncEnabled = choiceIndex ("TIMEMODE", 0) > 0;
-        const auto rateNorm = syncEnabled ? normalizedRange (static_cast<float> (choiceIndex ("TIMEDIV", 14)), 0.0f, 15.0f)
-                                          : normalizedRange (actualValue ("RHYTHMGATE_RATE", 8.0f), 0.25f, 32.0f);
-        const auto depth = clamp01 (actualValue ("RHYTHMGATE_DEPTH", 0.8f));
-        const auto floor = clamp01 (actualValue ("GATEFLOOR", 0.06f));
-        const auto spread = clamp01 (actualValue ("FXSPREAD", 0.18f));
-        const auto shape = choiceIndex ("LFO3SHAPE", 0);
-        drawHeader ("Rhythm Gate Mask", syncEnabled ? ("Pattern " + choiceText ("TIMEDIV", "1/8T"))
-                                                    : (parameterValueText (audioProcessor.apvts, "RHYTHMGATE_RATE")
-                                                       + " | " + choiceText ("LFO3SHAPE", "Sine")));
-        drawGrid (plot, 8, 4, false);
+    Processor& p;
+    String name,sampleBank,sampleName,displayedKit;
+    Style lf;
+    Key prev,next,listen,panic,lower,upper,hold,random,bypassAutomation,browse,kickPage;
+    std::unique_ptr<Group> kickDials;
+    std::unique_ptr<PadLibrary> library;
+    std::unique_ptr<State::ButtonAttachment> automationAttachment;
+    ComboBox preset;
+    std::unique_ptr<State::ComboBoxAttachment> presetAttachment;
+    std::unique_ptr<ParameterAttachment> kitWatch, mixWatch, roomWatch, concertWatch;
+    OwnedArray<Key> tabs, oscSelect;
+    OwnedArray<Page> pages;
+    OwnedArray<Pad> pads;
+    OwnedArray<Group> padControls;
+    std::unique_ptr<MidiKeyboardComponent> keyboard;
+    TooltipWindow tips;
+    Rect header,brand,patch,meter,footer,inspector;
+    bool vec=false,drum=false,virus=false,pad=false,acid=false;
+    int selectedPad=0,pageIndex=0,octave=3;
+    double lastFrame=0,lastSamples=0;
+    mutagen::ui::FrameClock frames;
+    float level[2]{};
+};
 
-        auto lanes = plot.reduced (14.0f, 12.0f);
-        auto topLane = lanes.removeFromTop (lanes.getHeight() * 0.5f - 6.0f);
-        lanes.removeFromTop (12.0f);
-        auto bottomLane = lanes;
-        const auto cycles = 1.0f + rateNorm * 3.0f;
-
-        const auto drawGateLane = [&] (juce::Rectangle<float> lane, const juce::String& label, juce::Colour colour, float phaseOffset)
-        {
-            auto labelArea = lane.removeFromLeft (28.0f);
-            g.setFont (juce::Font (9.8f, juce::Font::bold));
-            g.setColour (hintColour);
-            g.drawFittedText (label, labelArea.toNearestInt(), juce::Justification::centredLeft, 1);
-
-            juce::Path gatePath;
-            juce::Path fillPath;
-            const auto floorY = lane.getBottom() - 6.0f;
-
-            for (int pointIndex = 0; pointIndex <= 112; ++pointIndex)
-            {
-                const auto xNorm = static_cast<float> (pointIndex) / 112.0f;
-                const auto phase = xNorm * cycles * 2.0f + nowSeconds * (0.4f + rateNorm) + phaseOffset;
-                const auto gate = 0.5f * (previewLfoValue (shape, phase) + 1.0f);
-                const auto gain = juce::jmap (depth, 1.0f, juce::jmap (gate, floor, 1.0f));
-                const auto x = juce::jmap (xNorm, lane.getX(), lane.getRight());
-                const auto y = juce::jmap (gain, floorY, lane.getY() + 4.0f);
-
-                if (pointIndex == 0)
-                {
-                    gatePath.startNewSubPath (x, y);
-                    fillPath.startNewSubPath (x, floorY);
-                    fillPath.lineTo (x, y);
-                }
-                else
-                {
-                    gatePath.lineTo (x, y);
-                    fillPath.lineTo (x, y);
-                }
-            }
-
-            fillPath.lineTo (lane.getRight(), floorY);
-            fillPath.closeSubPath();
-            g.setColour (colour.withAlpha (0.14f + depth * 0.18f));
-            g.fillPath (fillPath);
-            g.setColour (colour.withAlpha (0.88f));
-            g.strokePath (gatePath, juce::PathStrokeType (1.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        };
-
-        drawGateLane (topLane, "L", primary, 0.0f);
-        drawGateLane (bottomLane, "R", secondary, spread * 0.35f);
-        return;
-    }
-}
-
-void AdvancedVSTiAudioProcessorEditor::paint (juce::Graphics& g)
+AdvancedVSTiAudioProcessorEditor::AdvancedVSTiAudioProcessorEditor(AdvancedVSTiAudioProcessor& owner)
+    : AudioProcessorEditor(owner),surface(std::make_unique<Surface>(owner))
 {
-    if (isTribute303())
-    {
-        const auto uiScale = juce::jlimit (0.75f, 1.6f, juce::jmin (getWidth() / 1020.0f, getHeight() / 430.0f));
-        const auto s = [uiScale] (float value) { return scaledFloat (value, uiScale); };
-        const auto si = [uiScale] (float value) { return scaledInt (value, uiScale); };
-        auto bounds = getLocalBounds().toFloat();
-        g.fillAll (theme.background);
-
-        auto unit = bounds.reduced (s (14.0f));
-        g.setColour (juce::Colours::black.withAlpha (0.28f));
-        g.fillRoundedRectangle (unit.translated (0.0f, s (5.0f)), s (22.0f));
-
-        g.setColour (theme.faceplate);
-        g.fillRoundedRectangle (unit, s (22.0f));
-        g.setColour (juce::Colours::white.withAlpha (0.65f));
-        g.drawRoundedRectangle (unit.reduced (s (1.0f)), s (22.0f), juce::jmax (1.0f, s (1.0f)));
-        g.setColour (theme.trim);
-        g.drawRoundedRectangle (unit, s (22.0f), juce::jmax (1.0f, s (1.4f)));
-
-        auto topStrip = unit.removeFromTop (s (52.0f));
-        g.setColour (theme.accent);
-        g.fillRoundedRectangle (topStrip.reduced (s (12.0f), s (10.0f)), s (10.0f));
-        g.setColour (juce::Colours::black.withAlpha (0.22f));
-        g.drawRoundedRectangle (topStrip.reduced (s (12.0f), s (10.0f)), s (10.0f), juce::jmax (1.0f, s (1.0f)));
-
-        g.setColour (theme.legend);
-        g.setFont (juce::Font (11.5f * uiScale, juce::Font::bold));
-        g.drawFittedText ("COMPUTER CONTROLLED - ACID BASS LINE SYNTHESIZER",
-                          getLocalBounds().reduced (si (32.0f), si (20.0f)).removeFromTop (si (22.0f)),
-                          juce::Justification::centredRight,
-                          1);
-
-        auto buttonRow = getLocalBounds().reduced (si (32.0f), si (26.0f)).removeFromBottom (si (30.0f)).toFloat();
-        const float buttonWidth = s (28.0f);
-        const float gap = s (7.0f);
-        const float totalWidth = (buttonWidth * 16.0f) + (gap * 15.0f);
-        float x = buttonRow.getCentreX() - (totalWidth * 0.5f);
-        for (int index = 0; index < 16; ++index)
-        {
-            juce::Rectangle<float> step (x, buttonRow.getY(), buttonWidth, s (18.0f));
-            g.setColour ((index % 4 == 0) ? theme.accent.withAlpha (0.88f) : theme.trim.withAlpha (0.65f));
-            g.fillRoundedRectangle (step, s (5.0f));
-            g.setColour (juce::Colours::black.withAlpha (0.25f));
-            g.drawRoundedRectangle (step, s (5.0f), juce::jmax (1.0f, s (1.0f)));
-            x += buttonWidth + gap;
-        }
-        return;
-    }
-
-    if (usesFixedInstrumentLayout())
-    {
-        auto bounds = getLocalBounds().toFloat();
-        juce::ColourGradient background (theme.background.brighter (0.06f), bounds.getTopLeft(),
-                                         theme.background.darker (0.24f), bounds.getBottomRight(), false);
-        g.setGradientFill (background);
-        g.fillAll();
-
-        auto hero = bounds.removeFromTop (126.0f);
-        juce::ColourGradient heroGlow (theme.accentGlow.withAlpha (0.34f), hero.getX() + 120.0f, hero.getY() + 18.0f,
-                                       theme.background.withAlpha (0.0f), hero.getRight(), hero.getBottom(), true);
-        g.setGradientFill (heroGlow);
-        g.fillRoundedRectangle (hero.reduced (16.0f, 12.0f), 24.0f);
-
-        g.setColour (theme.panelEdge);
-        g.drawRoundedRectangle (hero.reduced (16.0f, 12.0f), 24.0f, 1.3f);
-
-        g.setColour (theme.accent.withAlpha (0.6f));
-        g.fillRoundedRectangle (juce::Rectangle<float> (24.0f, 108.0f, static_cast<float> (getWidth()) - 48.0f, 2.5f), 1.25f);
-
-        if (audioProcessor.isNativeFxFlavor())
-            paintNativeFxVisualizer (g);
-
-        if (isTribute909())
-        {
-            auto content = getLocalBounds().reduced (kFixedInstrumentOuterPadding);
-            content.removeFromTop (kFixedDrumHeroHeight + kFixedDrumHeroGap);
-            if (! choiceCards.isEmpty())
-                content.removeFromTop (kFixedDrumChoiceHeight + kFixedDrumChoiceBottomGap);
-
-            const int masterWidth = fixedDrumSectionWidth (5);
-            const int kickWidth = fixedDrumSectionWidth (4);
-            const int snareWidth = fixedDrumSectionWidth (4);
-            const int lowTomWidth = fixedDrumSectionWidth (3);
-            const int midTomWidth = fixedDrumSectionWidth (3);
-            const int highTomWidth = fixedDrumSectionWidth (3);
-            const int rimClapWidth = fixedDrumSectionWidth (2);
-            const int hatWidth = fixedDrumSectionWidth (4);
-            const int cymbalWidth = fixedDrumSectionWidth (4);
-            const int percWidth = fixedDrumSectionWidth (4);
-
-            const int row1Width = masterWidth + kickWidth + snareWidth + (kFixedDrumSectionGap * 2);
-            const int row2Width = lowTomWidth + midTomWidth + highTomWidth + (kFixedDrumSectionGap * 2);
-            const int row3Width = rimClapWidth + hatWidth + cymbalWidth + percWidth + (kFixedDrumSectionGap * 3);
-
-            const int row1X = content.getX() + (content.getWidth() - row1Width) / 2;
-            const int row2X = content.getX() + (content.getWidth() - row2Width) / 2;
-            const int row3X = content.getX() + (content.getWidth() - row3Width) / 2;
-            const int row1Y = content.getY();
-            const int row2Y = row1Y + kFixedDrumSectionHeight + kFixedDrumSectionRowGap;
-            const int row3Y = row2Y + kFixedDrumSectionHeight + kFixedDrumSectionRowGap;
-
-            auto drawSection = [&] (juce::Rectangle<int> bounds, const juce::String& title)
-            {
-                auto area = bounds.toFloat();
-                g.setColour (theme.faceplate.withAlpha (0.94f));
-                g.fillRoundedRectangle (area, 14.0f);
-                g.setColour (theme.panelEdge.withAlpha (0.88f));
-                g.drawRoundedRectangle (area, 14.0f, 1.1f);
-                g.setColour (theme.accent.withAlpha (0.78f));
-                g.fillRoundedRectangle (juce::Rectangle<float> (area.getX() + 10.0f, area.getY() + 8.0f, area.getWidth() - 20.0f, 2.0f), 1.0f);
-
-                g.setFont (juce::Font (juce::FontOptions { 9.8f, juce::Font::bold }));
-                g.setColour (theme.legend.isTransparent() ? theme.text : theme.legend);
-                g.drawFittedText (title,
-                                  bounds.reduced (12, 8).removeFromTop (14),
-                                  juce::Justification::centredLeft,
-                                  1,
-                                  0.8f);
-            };
-
-            drawSection ({ row1X, row1Y, masterWidth, kFixedDrumSectionHeight }, "MASTER");
-            drawSection ({ row1X + masterWidth + kFixedDrumSectionGap, row1Y, kickWidth, kFixedDrumSectionHeight }, "KICK");
-            drawSection ({ row1X + masterWidth + kickWidth + (kFixedDrumSectionGap * 2), row1Y, snareWidth, kFixedDrumSectionHeight }, "SNARE");
-
-            drawSection ({ row2X, row2Y, lowTomWidth, kFixedDrumSectionHeight }, "LOW TOM");
-            drawSection ({ row2X + lowTomWidth + kFixedDrumSectionGap, row2Y, midTomWidth, kFixedDrumSectionHeight }, "MID TOM");
-            drawSection ({ row2X + lowTomWidth + midTomWidth + (kFixedDrumSectionGap * 2), row2Y, highTomWidth, kFixedDrumSectionHeight }, "HIGH TOM");
-
-            drawSection ({ row3X, row3Y, rimClapWidth, kFixedDrumSectionHeight }, "RIM / CLAP");
-            drawSection ({ row3X + rimClapWidth + kFixedDrumSectionGap, row3Y, hatWidth, kFixedDrumSectionHeight }, "HI-HATS");
-            drawSection ({ row3X + rimClapWidth + hatWidth + (kFixedDrumSectionGap * 2), row3Y, cymbalWidth, kFixedDrumSectionHeight }, "CYMBALS");
-            drawSection ({ row3X + rimClapWidth + hatWidth + cymbalWidth + (kFixedDrumSectionGap * 3), row3Y, percWidth, kFixedDrumSectionHeight }, "PERCUSSION");
-        }
-
-        return;
-    }
-
-    if (isTribute909() && ! usesFixedInstrumentLayout())
-    {
-        if (backgroundImage.isValid())
-        {
-            g.drawImage (backgroundImage, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
-            return;
-        }
-
-        const auto uiScale = juce::jlimit (0.72f, 1.45f, juce::jmin (getWidth() / 1120.0f, getHeight() / 640.0f));
-        const auto s = [uiScale] (float value) { return scaledFloat (value, uiScale); };
-        const auto si = [uiScale] (float value) { return scaledInt (value, uiScale); };
-        auto bounds = getLocalBounds().toFloat();
-        juce::ColourGradient faceplate (theme.faceplate.brighter (0.03f), bounds.getTopLeft(),
-                                        theme.faceplate.darker (0.08f), bounds.getBottomRight(), false);
-        g.setGradientFill (faceplate);
-        g.fillAll();
-
-        g.setColour (juce::Colours::white.withAlpha (0.38f));
-        g.drawRect (getLocalBounds().reduced (1), 1);
-
-        auto frame = bounds.reduced (s (12.0f));
-        g.setColour (theme.trim.withAlpha (0.8f));
-        g.drawRoundedRectangle (frame, s (10.0f), juce::jmax (1.0f, s (1.0f)));
-
-        auto hero = frame.removeFromTop (s (82.0f));
-        auto titleStrip = hero.removeFromTop (s (38.0f));
-        g.setColour (theme.legend);
-        g.setFont (juce::Font (28.0f * uiScale, juce::Font::bold));
-        g.drawFittedText ("TR-909", titleStrip.toNearestInt().removeFromLeft (si (220.0f)), juce::Justification::centredLeft, 1);
-        g.setColour (theme.panelEdge);
-        g.setFont (juce::Font (14.0f * uiScale, juce::Font::bold));
-        g.drawFittedText ("RHYTHM COMPOSER", titleStrip.toNearestInt().removeFromRight (si (280.0f)), juce::Justification::centredRight, 1);
-
-        auto drawSection = [&] (juce::Rectangle<float> area, const juce::String& title)
-        {
-            g.setColour (theme.faceplate.withAlpha (0.95f));
-            g.fillRoundedRectangle (area, s (7.0f));
-            g.setColour (theme.trim.withAlpha (0.9f));
-            g.drawRoundedRectangle (area, s (7.0f), juce::jmax (1.0f, s (1.0f)));
-            const auto titleBounds = area.toNearestInt().reduced (si (8.0f), si (2.0f)).removeFromTop (si (14.0f));
-            auto header = area.removeFromTop (s (18.0f));
-            g.setColour (theme.panelEdge);
-            g.fillRoundedRectangle (header, s (5.0f));
-            g.setColour (theme.accent.withAlpha (0.92f));
-            g.fillRect (header.removeFromBottom (s (2.0f)));
-            g.setColour (theme.legend);
-            g.setFont (juce::Font (8.2f * uiScale, juce::Font::bold));
-            g.drawFittedText (title, titleBounds, juce::Justification::centredLeft, 1);
-        };
-
-        auto surface = frame.reduced (s (10.0f));
-        surface.removeFromTop (s (70.0f));
-        auto bottomDecor = surface.removeFromBottom (s (82.0f));
-        auto topControls = surface;
-        auto leftRail = topControls.removeFromLeft (s (180.0f));
-        topControls.removeFromLeft (s (6.0f));
-
-        const float gap = s (6.0f);
-        const float ratioSum = 1.55f + 1.55f + 1.15f + 1.15f + 1.15f + 0.95f + 1.55f + 1.55f;
-        const float unit = (topControls.getWidth() - gap * 7.0f) / ratioSum;
-        auto kickArea = topControls.removeFromLeft (unit * 1.55f);
-        topControls.removeFromLeft (gap);
-        auto snareArea = topControls.removeFromLeft (unit * 1.55f);
-        topControls.removeFromLeft (gap);
-        auto lowTomArea = topControls.removeFromLeft (unit * 1.15f);
-        topControls.removeFromLeft (gap);
-        auto midTomArea = topControls.removeFromLeft (unit * 1.15f);
-        topControls.removeFromLeft (gap);
-        auto highTomArea = topControls.removeFromLeft (unit * 1.15f);
-        topControls.removeFromLeft (gap);
-        auto rimClapArea = topControls.removeFromLeft (unit * 0.95f);
-        topControls.removeFromLeft (gap);
-        auto hatArea = topControls.removeFromLeft (unit * 1.55f);
-        topControls.removeFromLeft (gap);
-        auto cymbalArea = topControls;
-
-        drawSection (leftRail, "MASTER");
-        drawSection (kickArea, "BASS DRUM");
-        drawSection (snareArea, "SNARE DRUM");
-        drawSection (lowTomArea, "LOW TOM");
-        drawSection (midTomArea, "MID TOM");
-        drawSection (highTomArea, "HI TOM");
-        drawSection (rimClapArea, "RIM / CLAP");
-        drawSection (hatArea, "HI HAT");
-        drawSection (cymbalArea, "CYMBAL");
-        drawSection (bottomDecor.removeFromLeft (juce::jmin (s (290.0f), bottomDecor.getWidth() * 0.31f)), "PRESET / FILTER");
-        drawSection (bottomDecor, "PERCUSSION LEVELS");
-
-        auto stepStrip = frame.removeFromBottom (s (34.0f)).reduced (s (10.0f), s (5.0f));
-        const float buttonWidth = (stepStrip.getWidth() - 15.0f * s (5.0f)) / 16.0f;
-        float stepX = stepStrip.getX();
-        for (int index = 0; index < 16; ++index)
-        {
-            juce::Rectangle<float> step (stepX, stepStrip.getY(), buttonWidth, stepStrip.getHeight());
-            g.setColour (theme.faceplate.brighter (0.06f));
-            g.fillRoundedRectangle (step, s (4.0f));
-            g.setColour (theme.trim.withAlpha (0.9f));
-            g.drawRoundedRectangle (step, s (4.0f), juce::jmax (1.0f, s (1.0f)));
-            g.setColour (theme.panelEdge);
-            g.setFont (juce::Font (8.6f * uiScale, juce::Font::bold));
-            g.drawFittedText (juce::String (index + 1), step.toNearestInt(), juce::Justification::centred, 1);
-            stepX += buttonWidth + s (5.0f);
-        }
-        return;
-    }
-
-    if (isTributeVirus())
-    {
-        const auto uiScale = juce::jlimit (0.9f, 1.2f, juce::jmin (getWidth() / static_cast<float> (kVirusTemplateWidth),
-                                                                   getHeight() / static_cast<float> (kVirusTemplateHeight)));
-        const int surfaceHeight = juce::jmin (getHeight(), juce::roundToInt (kVirusTemplateHeight * uiScale));
-        juce::ColourGradient surfaceFill (juce::Colour::fromRGB (91, 95, 100), 0.0f, 0.0f,
-                                          juce::Colour::fromRGB (55, 58, 63), 0.0f, static_cast<float> (surfaceHeight), false);
-        g.setGradientFill (surfaceFill);
-        g.fillRect (0, 0, getWidth(), surfaceHeight);
-
-        if (getHeight() > surfaceHeight)
-        {
-            juce::ColourGradient keyboardArea (juce::Colour::fromRGB (66, 69, 74), 0.0f, static_cast<float> (surfaceHeight),
-                                               juce::Colour::fromRGB (44, 46, 50), 0.0f, static_cast<float> (getHeight()), false);
-            g.setGradientFill (keyboardArea);
-            g.fillRect (0, surfaceHeight, getWidth(), getHeight() - surfaceHeight);
-            g.setColour (juce::Colours::white.withAlpha (0.14f));
-            g.drawLine (0.0f, static_cast<float> (surfaceHeight), static_cast<float> (getWidth()), static_cast<float> (surfaceHeight), 1.0f);
-        }
-
-        auto scaledRect = [uiScale] (juce::Rectangle<float> rect)
-        {
-            return juce::Rectangle<float> (rect.getX() * uiScale,
-                                           rect.getY() * uiScale,
-                                           rect.getWidth() * uiScale,
-                                           rect.getHeight() * uiScale);
-        };
-
-        for (const auto& group : virusGroupChrome())
-        {
-            auto frame = scaledRect (group.frame);
-            auto tab = scaledRect (group.tab).translated (0.0f, -scaledFloat (3.0f, uiScale));
-            const auto frameCorner = scaledFloat (4.0f, uiScale);
-            const auto frameOutline = juce::jmax (1.0f, scaledFloat (1.0f, uiScale));
-
-            g.setColour (juce::Colour::fromRGBA (24, 28, 34, 168));
-            g.fillRoundedRectangle (frame, frameCorner);
-            g.setColour (juce::Colours::white.withAlpha (0.55f));
-            g.drawRoundedRectangle (frame, frameCorner, frameOutline);
-
-            g.setColour (juce::Colours::white.withAlpha (0.8f));
-            g.fillRect (tab);
-            g.drawRect (tab.toNearestInt(), juce::roundToInt (juce::jmax (1.0f, scaledFloat (1.0f, uiScale))));
-
-            auto textBounds = tab.toNearestInt().reduced (scaledInt (5.0f, uiScale), 0);
-            g.setFont (juce::Font (juce::FontOptions { 6.2f * uiScale, juce::Font::bold }));
-            g.setColour (juce::Colour::fromRGB (18, 20, 24));
-            g.drawFittedText (group.title, textBounds, juce::Justification::centredLeft, 1);
-        }
-
-        return;
-    }
-
-    if (theme.vecPadMachine)
-    {
-        auto bounds = getLocalBounds().toFloat();
-        juce::ColourGradient background (theme.background.brighter (0.08f), bounds.getTopLeft(),
-                                         theme.background.darker (0.22f), bounds.getBottomRight(), false);
-        g.setGradientFill (background);
-        g.fillAll();
-
-        auto chassis = bounds.reduced (14.0f);
-        juce::ColourGradient chassisFill (theme.faceplate.brighter (0.04f), chassis.getTopLeft(),
-                                          theme.faceplate.darker (0.16f), chassis.getBottomRight(), false);
-        g.setGradientFill (chassisFill);
-        g.fillRoundedRectangle (chassis, 24.0f);
-        g.setColour (theme.panelEdge.withAlpha (0.9f));
-        g.drawRoundedRectangle (chassis, 24.0f, 1.4f);
-
-        auto header = chassis.reduced (18.0f, 16.0f).removeFromTop (80.0f);
-        g.setColour (theme.accent.withAlpha (0.78f));
-        g.fillRoundedRectangle (header.removeFromBottom (3.0f), 1.5f);
-        return;
-    }
-
-    auto bounds = getLocalBounds().toFloat();
-    juce::ColourGradient background (theme.background.brighter (0.06f), bounds.getTopLeft(),
-                                     theme.background.darker (0.24f), bounds.getBottomRight(), false);
-    g.setGradientFill (background);
-    g.fillAll();
-
-    auto hero = bounds.removeFromTop (126.0f);
-    juce::ColourGradient heroGlow (theme.accentGlow.withAlpha (0.34f), hero.getX() + 120.0f, hero.getY() + 18.0f,
-                                   theme.background.withAlpha (0.0f), hero.getRight(), hero.getBottom(), true);
-    g.setGradientFill (heroGlow);
-    g.fillRoundedRectangle (hero.reduced (16.0f, 12.0f), 24.0f);
-
-    g.setColour (theme.panelEdge);
-    g.drawRoundedRectangle (hero.reduced (16.0f, 12.0f), 24.0f, 1.3f);
-
-    g.setColour (theme.accent.withAlpha (0.6f));
-    g.fillRoundedRectangle (juce::Rectangle<float> (24.0f, 108.0f, static_cast<float> (getWidth()) - 48.0f, 2.5f), 1.25f);
+    addAndMakeVisible(*surface);
+    const auto s=surface->designSize();
+    setResizable(true,true);
+    setResizeLimits(s.x-80,s.y-24,s.x*2,s.y*2);
+    setSize(s.x,s.y);
 }
-
-void AdvancedVSTiAudioProcessorEditor::paintOverChildren (juce::Graphics& g)
-{
-    if (usesFixedInstrumentLayout())
-    {
-        const auto specs = buildKnobSpecs();
-        const auto titleColour = theme.text.withAlpha (0.96f);
-        const auto shadowColour = juce::Colours::black.withAlpha (0.46f);
-        const auto osdBorder = theme.accent.withAlpha (0.75f);
-
-        auto drawFittedLabel = [&g, shadowColour] (juce::Rectangle<int> area,
-                                                   const juce::String& text,
-                                                   float fontSize,
-                                                   juce::Colour colour,
-                                                   int maxLines,
-                                                   float minimumScale = 0.7f)
-        {
-            if (text.isEmpty() || area.isEmpty())
-                return;
-
-            g.setFont (juce::Font (juce::FontOptions { fontSize, juce::Font::bold }));
-            g.setColour (shadowColour);
-            g.drawFittedText (text, area.translated (0, 1), juce::Justification::centred, maxLines, minimumScale);
-            g.setColour (colour);
-            g.drawFittedText (text, area, juce::Justification::centred, maxLines, minimumScale);
-        };
-
-        for (int index = 0; index < knobCards.size() && index < static_cast<int> (specs.size()); ++index)
-        {
-            const auto knobBounds = knobCards[index]->getBounds();
-            if (knobBounds.isEmpty())
-                continue;
-
-            const int labelWidth = isTribute909() ? kFixedDrumLabelWidth : kFixedInstrumentLabelWidth;
-            const int labelYOffset = isTribute909() ? -12 : -9;
-            const int labelHeight = isTribute909() ? 24 : 28;
-            auto labelBounds = juce::Rectangle<int> (knobBounds.getCentreX() - (labelWidth / 2),
-                                                     knobBounds.getBottom() + labelYOffset,
-                                                     labelWidth,
-                                                     labelHeight)
-                                   .getIntersection (getLocalBounds().reduced (1));
-            drawFittedLabel (labelBounds,
-                             specs[static_cast<size_t> (index)].title.toUpperCase(),
-                             isTribute909() ? 9.0f : 10.8f,
-                             titleColour,
-                             isTribute909() ? 1 : 2,
-                             isTribute909() ? 0.76f : 0.62f);
-        }
-
-        const auto nowMs = juce::Time::getMillisecondCounterHiRes();
-        if (fixedInstrumentOsdUntilMs > nowMs && fixedInstrumentOsdValue.isNotEmpty())
-        {
-            auto osdBounds = juce::Rectangle<int> (getWidth() - 252, 28, 224, 60);
-            g.setColour (theme.panel.withAlpha (0.96f));
-            g.fillRoundedRectangle (osdBounds.toFloat(), 14.0f);
-            g.setColour (theme.panelEdge.withAlpha (0.92f));
-            g.drawRoundedRectangle (osdBounds.toFloat(), 14.0f, 1.1f);
-            g.setColour (osdBorder);
-            g.drawRoundedRectangle (osdBounds.toFloat().reduced (1.0f), 13.0f, 1.1f);
-
-            auto textArea = osdBounds.reduced (12, 8);
-            auto titleBounds = textArea.removeFromTop (14);
-            drawFittedLabel (titleBounds, fixedInstrumentOsdTitle.toUpperCase(), 9.4f, theme.hint.brighter (0.22f), 1, 0.7f);
-
-            g.setFont (juce::Font (juce::FontOptions { 15.0f, juce::Font::bold }));
-            g.setColour (shadowColour);
-            g.drawFittedText (fixedInstrumentOsdValue, textArea.translated (0, 1), juce::Justification::centredLeft, 1, 0.6f);
-            g.setColour (theme.accent.brighter (0.24f));
-            g.drawFittedText (fixedInstrumentOsdValue, textArea, juce::Justification::centredLeft, 1, 0.6f);
-        }
-
-        return;
-    }
-
-    if (! isTributeVirus())
-        return;
-
-    const bool showBackground = false;
-    const auto uiScale = juce::jlimit (0.9f, 1.2f, juce::jmin (getWidth() / static_cast<float> (kVirusTemplateWidth),
-                                                               getHeight() / static_cast<float> (kVirusTemplateHeight)));
-    const auto primaryColour = juce::Colour::fromRGB (226, 231, 238);
-    const auto secondaryColour = juce::Colour::fromRGB (208, 74, 69);
-
-    auto drawLegendLine = [&g] (juce::Rectangle<int> area, const juce::String& text, juce::Colour colour, const juce::Font& font)
-    {
-        if (text.isEmpty())
-            return;
-
-        g.setFont (font);
-        g.setColour (juce::Colours::black.withAlpha (0.72f));
-        g.drawFittedText (text, area.translated (0, 1), juce::Justification::centred, 1);
-        g.setColour (colour);
-        g.drawFittedText (text, area, juce::Justification::centred, 1);
-    };
-
-    auto drawLegend = [&] (juce::Rectangle<int> anchor, const VirusLegend& legend)
-    {
-        if (legend.primary.isEmpty())
-            return;
-
-        const int widthPad = scaledInt (static_cast<float> (legend.widthPad), uiScale);
-        const int yOffset = scaledInt (static_cast<float> (legend.yOffset), uiScale);
-        const int primaryHeight = scaledInt (7.0f, uiScale);
-        const int secondaryHeight = scaledInt (6.0f, uiScale);
-        const int secondaryGap = scaledInt (1.0f, uiScale);
-        auto textBounds = juce::Rectangle<int> (anchor.getX() - widthPad / 2,
-                                                anchor.getBottom() + yOffset,
-                                                anchor.getWidth() + widthPad,
-                                                primaryHeight + secondaryGap + secondaryHeight)
-            .getIntersection (getLocalBounds().reduced (1));
-
-        auto primaryBounds = textBounds.removeFromTop (primaryHeight);
-        drawLegendLine (primaryBounds, legend.primary, primaryColour,
-                        juce::Font (juce::FontOptions { 7.2f * uiScale, juce::Font::bold }));
-
-        if (legend.secondary.isNotEmpty())
-        {
-            textBounds.removeFromTop (secondaryGap);
-            drawLegendLine (textBounds.removeFromTop (secondaryHeight),
-                            legend.secondary,
-                            legend.accentSecondary ? secondaryColour : primaryColour.withAlpha (0.9f),
-                            juce::Font (juce::FontOptions { 5.6f * uiScale, juce::Font::bold }));
-        }
-    };
-
-    auto drawGroupLegend = [&] (std::initializer_list<const char*> keys, const VirusLegend& legend)
-    {
-        juce::Rectangle<int> groupBounds;
-        for (const auto* key : keys)
-        {
-            if (auto* button = findVirusPanelButton (key))
-            {
-                const auto bounds = button->getBounds();
-                if (! bounds.isEmpty())
-                    groupBounds = groupBounds.isEmpty() ? bounds : groupBounds.getUnion (bounds);
-            }
-        }
-
-        if (! groupBounds.isEmpty())
-            drawLegend (groupBounds, legend);
-    };
-
-    auto drawInlineIndicatorLabel = [&] (juce::Rectangle<int> area, const juce::String& text,
-                                         juce::Justification justification,
-                                         float fontScale, juce::Colour colour)
-    {
-        if (text.isEmpty() || area.isEmpty())
-            return;
-
-        auto clipped = area.getIntersection (getLocalBounds().reduced (1));
-        if (clipped.isEmpty())
-            return;
-
-        g.setFont (juce::Font (juce::FontOptions { fontScale * uiScale, juce::Font::bold }));
-        g.setColour (juce::Colours::black.withAlpha (0.72f));
-        g.drawFittedText (text, clipped.translated (0, 1), justification, 1);
-        g.setColour (colour);
-        g.drawFittedText (text, clipped, justification, 1);
-    };
-
-    auto drawLabelAboveButton = [&] (const juce::String& key, const juce::String& text, int width, int yOffset, float fontScale = 6.0f)
-    {
-        if (auto* button = findVirusPanelButton (key))
-        {
-            auto bounds = button->getBounds();
-            if (bounds.isEmpty())
-                return;
-
-            auto labelBounds = juce::Rectangle<int> (bounds.getCentreX() - width / 2,
-                                                     bounds.getY() + yOffset,
-                                                     width,
-                                                     scaledInt (8.0f, uiScale));
-            drawInlineIndicatorLabel (labelBounds, text, juce::Justification::centred, fontScale, primaryColour);
-        }
-    };
-
-    auto drawLabelRightOfButton = [&] (const juce::String& key, const juce::String& text, int xOffset, int width, float fontScale = 6.0f)
-    {
-        if (auto* button = findVirusPanelButton (key))
-        {
-            auto bounds = button->getBounds();
-            if (bounds.isEmpty())
-                return;
-
-            auto labelBounds = juce::Rectangle<int> (bounds.getRight() + xOffset,
-                                                     bounds.getY() - scaledInt (1.0f, uiScale),
-                                                     width,
-                                                     bounds.getHeight() + scaledInt (2.0f, uiScale));
-            drawInlineIndicatorLabel (labelBounds, text, juce::Justification::centredLeft, fontScale, primaryColour);
-        }
-    };
-
-    auto drawLabelLeftOfButton = [&] (const juce::String& key, const juce::String& text, int xOffset, int width, float fontScale = 6.0f)
-    {
-        if (auto* button = findVirusPanelButton (key))
-        {
-            auto bounds = button->getBounds();
-            if (bounds.isEmpty())
-                return;
-
-            auto labelBounds = juce::Rectangle<int> (bounds.getX() - xOffset - width,
-                                                     bounds.getY() - scaledInt (1.0f, uiScale),
-                                                     width,
-                                                     bounds.getHeight() + scaledInt (2.0f, uiScale));
-            drawInlineIndicatorLabel (labelBounds, text, juce::Justification::centredRight, fontScale, primaryColour);
-        }
-    };
-
-    for (int index = 0; index < knobCards.size(); ++index)
-    {
-        auto legend = virusKnobLegend (index);
-        if (showBackground)
-        {
-            switch (index)
-            {
-                case 7:
-                case 15:
-                case 8:
-                case 16:
-                case 9:
-                    legend.yOffset += 3;
-                    break;
-
-                case 3:
-                    legend.yOffset += 3;
-                    break;
-
-                case 17:
-                case 18:
-                case 19:
-                case 21:
-                    legend.yOffset += 4;
-                    break;
-
-                case 13:
-                case 10:
-                case 20:
-                    legend.yOffset += 5;
-                    break;
-
-                case 22:
-                case 26:
-                    legend.yOffset += 1;
-                    break;
-
-                default:
-                    break;
-            }
-        }
-        if (! legend.primary.isEmpty() && ! knobCards[index]->getBounds().isEmpty())
-        {
-            auto anchor = knobCards[index]->getBounds();
-            anchor.setHeight (knobCards[index]->slider.getBounds().getBottom());
-            drawLegend (anchor, legend);
-        }
-    }
-
-    const std::array<const char*, 39> buttonKeys {
-        "arpEdit", "arpOn",
-        "matrixSelect",
-        "modEdit", "modEnvMode", "modShape", "modSelect", "modAssign", "modSelectRight",
-        "oscSelect", "oscEdit", "osc3On", "mono", "syncPanel",
-        "fxSelectA", "fxEditA", "fxSelectB", "fxEditB",
-        "displayExit", "displayTap", "displayEdit", "displayConfig", "displayStore", "displayUndo", "displayShift", "displaySearch",
-        "partLeft", "part", "multi", "single", "parameters", "parametersNext", "valueProgram", "valueProgramNext",
-        "filterEdit", "filter1Focus", "filterMode", "filter2Focus", "filterSelect"
-    };
-
-    for (const auto* key : buttonKeys)
-    {
-        if (auto* button = findVirusPanelButton (key))
-        {
-            const auto legend = virusButtonLegend (key);
-            if (! legend.primary.isEmpty() && ! button->getBounds().isEmpty())
-                drawLegend (button->getBounds(), legend);
-        }
-    }
-
-    drawGroupLegend ({ "matrixDest", "matrixSource" }, { "DESTINATION", {}, false, 42, 1 });
-    drawGroupLegend ({ "transposeDown", "transposeUp" }, { "TRANSPOSE", "POWER ON/OFF", false, 24, 1 });
-    drawGroupLegend ({ "partLeft", "part" }, { "PART", {}, false, 18, 1 });
-    drawGroupLegend ({ "parameters", "parametersNext" }, { "PARAMETERS", "BANK", false, 24, 1 });
-    drawGroupLegend ({ "valueProgram", "valueProgramNext" }, { "VALUE", "PROGRAM", false, 18, 1 });
-    drawGroupLegend ({ "filter2Focus", "filterSelect" }, { "SELECT", {}, false, 22, 1 });
-
-    drawLabelAboveButton ("modLfo1", "LFO 1", scaledInt (30.0f, uiScale), scaledInt (10.0f, uiScale));
-    drawLabelAboveButton ("modLfo2", "LFO 2", scaledInt (30.0f, uiScale), scaledInt (10.0f, uiScale));
-    drawLabelAboveButton ("modLfo3", "LFO 3", scaledInt (30.0f, uiScale), scaledInt (10.0f, uiScale));
-
-    drawLabelRightOfButton ("oscLed1", "OSC 1", scaledInt (1.0f, uiScale), scaledInt (28.0f, uiScale));
-    drawLabelRightOfButton ("oscLed2", "OSC 2", scaledInt (1.0f, uiScale), scaledInt (28.0f, uiScale));
-    drawLabelRightOfButton ("oscLed3", "OSC 3", scaledInt (1.0f, uiScale), scaledInt (28.0f, uiScale));
-
-    drawLabelRightOfButton ("fxDelay", "DELAY", scaledInt (-4.0f, uiScale), scaledInt (20.0f, uiScale), 5.2f);
-    drawLabelRightOfButton ("fxReverb", "REVERB", scaledInt (-4.0f, uiScale), scaledInt (26.0f, uiScale), 5.2f);
-    drawLabelRightOfButton ("fxLowEq", "LOW-EQ", scaledInt (-4.0f, uiScale), scaledInt (24.0f, uiScale), 5.2f);
-    drawLabelRightOfButton ("fxMidEq", "MID-EQ", scaledInt (-4.0f, uiScale), scaledInt (24.0f, uiScale), 5.2f);
-    drawLabelRightOfButton ("fxHighEq", "HIGH-EQ", scaledInt (-4.0f, uiScale), scaledInt (28.0f, uiScale), 5.2f);
-
-    drawLabelRightOfButton ("fxDistortion", "DISTORTION", scaledInt (-2.0f, uiScale), scaledInt (38.0f, uiScale), 6.2f);
-    drawLabelRightOfButton ("fxCharacter", "CHARACTER", scaledInt (-2.0f, uiScale), scaledInt (38.0f, uiScale), 6.2f);
-    drawLabelRightOfButton ("fxChorus", "CHORUS", scaledInt (-2.0f, uiScale), scaledInt (28.0f, uiScale), 6.2f);
-    drawLabelRightOfButton ("fxPhaser", "PHASER", scaledInt (-2.0f, uiScale), scaledInt (28.0f, uiScale), 6.2f);
-    drawLabelRightOfButton ("fxOthers", "OTHERS", scaledInt (-2.0f, uiScale), scaledInt (28.0f, uiScale), 6.2f);
-
-    if (auto* filter1Led = findVirusPanelButton ("filter1ActiveLed"))
-        if (auto* filter1Button = findVirusPanelButton ("filter2Focus"))
-        {
-            auto ledBounds = filter1Led->getBounds();
-            auto buttonBounds = filter1Button->getBounds();
-            auto labelBounds = juce::Rectangle<int> (buttonBounds.getCentreX() - scaledInt (13.0f, uiScale),
-                                                     ledBounds.getY() - scaledInt (1.0f, uiScale),
-                                                     scaledInt (26.0f, uiScale),
-                                                     ledBounds.getHeight() + scaledInt (2.0f, uiScale));
-            drawInlineIndicatorLabel (labelBounds, "FLT 1", juce::Justification::centred, 5.8f, primaryColour);
-        }
-
-    if (auto* filter2Led = findVirusPanelButton ("filter2ActiveLed"))
-        if (auto* filter2Button = findVirusPanelButton ("filterSelect"))
-        {
-            auto ledBounds = filter2Led->getBounds();
-            auto buttonBounds = filter2Button->getBounds();
-            auto labelBounds = juce::Rectangle<int> (buttonBounds.getCentreX() - scaledInt (13.0f, uiScale),
-                                                     ledBounds.getY() - scaledInt (1.0f, uiScale),
-                                                     scaledInt (26.0f, uiScale),
-                                                     ledBounds.getHeight() + scaledInt (2.0f, uiScale));
-            drawInlineIndicatorLabel (labelBounds, "FLT 2", juce::Justification::centred, 5.8f, primaryColour);
-        }
-
-    if (auto* leftModeLed = findVirusPanelButton ("filter1ModeBs"))
-        if (auto* rightModeLed = findVirusPanelButton ("filter2ModeBs"))
-        {
-            auto leftBounds = leftModeLed->getBounds();
-            auto rightBounds = rightModeLed->getBounds();
-            auto labelBounds = juce::Rectangle<int> (leftBounds.getX() - scaledInt (2.0f, uiScale),
-                                                     juce::jmax (leftBounds.getBottom(), rightBounds.getBottom()) + scaledInt (6.0f, uiScale),
-                                                     (rightBounds.getRight() - leftBounds.getX()) + scaledInt (4.0f, uiScale),
-                                                     scaledInt (8.0f, uiScale));
-            drawInlineIndicatorLabel (labelBounds, "MODE", juce::Justification::centred, 5.8f, primaryColour);
-        }
-
-    for (int slotIndex = 0; slotIndex < 6; ++slotIndex)
-        drawLabelRightOfButton ("matrixSlot" + juce::String (slotIndex + 1),
-                                "SLOT " + juce::String (slotIndex + 1),
-                                scaledInt (1.0f, uiScale),
-                                scaledInt (25.0f, uiScale),
-                                5.6f);
-
-    if (! showBackground)
-    {
-        auto drawLedDot = [&] (float centreX, float centreY, bool active)
-        {
-            const auto radius = scaledFloat (3.2f, uiScale);
-            const auto centre = juce::Point<float> (scaledFloat (centreX, uiScale), scaledFloat (centreY, uiScale));
-            auto ledBounds = juce::Rectangle<float> (radius * 2.0f, radius * 2.0f).withCentre (centre);
-            g.setColour (juce::Colours::black.withAlpha (0.45f));
-            g.fillEllipse (ledBounds.translated (0.0f, scaledFloat (0.7f, uiScale)));
-            g.setColour ((active ? secondaryColour.brighter (0.25f) : juce::Colour::fromRGB (82, 36, 36)).withAlpha (0.96f));
-            g.fillEllipse (ledBounds);
-            g.setColour (juce::Colours::white.withAlpha (active ? 0.38f : 0.16f));
-            g.drawEllipse (ledBounds.reduced (scaledFloat (0.2f, uiScale)), scaledFloat (0.65f, uiScale));
-        };
-
-        auto drawFixedLabel = [&] (float x, float y, float width, const juce::String& text)
-        {
-            auto labelBounds = juce::Rectangle<int> (scaledInt (x, uiScale),
-                                                     scaledInt (y, uiScale),
-                                                     scaledInt (width, uiScale),
-                                                     scaledInt (8.0f, uiScale));
-            drawInlineIndicatorLabel (labelBounds, text, juce::Justification::centredLeft, 5.8f, primaryColour);
-        };
-
-        const std::array<juce::String, 5> modLeftLabels { "OSC 1", "OSC 2/3", "PW", "RESO", "FLT GAIN" };
-        const std::array<juce::String, 6> modRightLabels { "CUTOFF 1", "CUTOFF 2", "SHAPE", "FM AMT", "PAN", "ASSIGN" };
-        int currentLfoDestination = 0;
-        if (auto* destinationParam = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter (virusLfoDestinationParamId (juce::jlimit (0, 2, virusModulatorIndex)))))
-            currentLfoDestination = juce::jlimit (0, destinationParam->choices.size() - 1, destinationParam->getIndex());
-
-        for (int index = 0; index < static_cast<int> (modLeftLabels.size()); ++index)
-        {
-            const float y = 142.0f + static_cast<float> (index * 12);
-            drawLedDot (222.0f, y + 4.0f, currentLfoDestination == index);
-            drawFixedLabel (227.0f, y, 40.0f, modLeftLabels[static_cast<size_t> (index)]);
-        }
-
-        for (int index = 0; index < static_cast<int> (modRightLabels.size()); ++index)
-        {
-            const float y = 140.0f + static_cast<float> (index * 12);
-            drawLedDot (300.0f, y + 4.0f, currentLfoDestination == static_cast<int> (modLeftLabels.size()) + index);
-            drawFixedLabel (307.0f, y, 42.0f, modRightLabels[static_cast<size_t> (index)]);
-        }
-
-        auto selectedShapeIndex = -1;
-        const auto selectedShapeParamId = virusModulatorIndex == 0 ? "LFO1SHAPE"
-                                        : virusModulatorIndex == 1 ? "LFO2SHAPE"
-                                                                   : "LFO3SHAPE";
-        if (auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter (selectedShapeParamId)))
-            selectedShapeIndex = juce::jlimit (0, static_cast<int> (parameter->choices.size()) - 1, parameter->getIndex());
-
-        const std::array<juce::String, 5> shapeSymbols { "~", "/\\", "/|", "X", "[ ]" };
-        for (int index = 0; index < static_cast<int> (shapeSymbols.size()); ++index)
-        {
-            const float y = 83.0f + static_cast<float> (index * 13);
-            const bool active = selectedShapeIndex == index;
-            drawLedDot (303.0f, y - 4.0f, active);
-            drawFixedLabel (311.0f, y - 6.0f, 22.0f, shapeSymbols[static_cast<size_t> (index)]);
-        }
-    }
-
-    const std::array<std::pair<const char*, const char*>, 4> filterModeRows {{
-        { "filter1ModeLp", "LP" },
-        { "filter1ModeHp", "HP" },
-        { "filter1ModeBp", "BP" },
-        { "filter1ModeBs", "BS" }
-    }};
-
-    for (const auto& [leftKey, label] : filterModeRows)
-    {
-        auto rightKey = juce::String (leftKey).replace ("filter1", "filter2");
-        if (auto* leftButton = findVirusPanelButton (leftKey))
-        {
-            if (auto* rightButton = findVirusPanelButton (rightKey))
-            {
-                const auto leftBounds = leftButton->getBounds();
-                const auto rightBounds = rightButton->getBounds();
-                if (! leftBounds.isEmpty() && ! rightBounds.isEmpty())
-                {
-                    auto labelBounds = juce::Rectangle<int> (leftBounds.getRight() - scaledInt (2.0f, uiScale),
-                                                             leftBounds.getY() - scaledInt (1.0f, uiScale),
-                                                             juce::jmax (scaledInt (16.0f, uiScale), rightBounds.getX() - leftBounds.getRight() - scaledInt (4.0f, uiScale)),
-                                                             leftBounds.getHeight() + scaledInt (2.0f, uiScale));
-                    drawInlineIndicatorLabel (labelBounds, label, juce::Justification::centred, 6.2f, primaryColour);
-                }
-            }
-        }
-    }
-
-    if (choiceCards.size() > 0
-        && choiceCards[0] != nullptr)
-    {
-        const auto nowMs = juce::Time::getMillisecondCounterHiRes();
-        const bool transientOsdActive = virusOsdPinned || virusOsdUntilMs > nowMs;
-        juce::String displayTitle = virusOsdTitle;
-        juce::String displayValue = virusOsdValue;
-        juce::String displayDetail = virusOsdDetail;
-        juce::String displayHeaderCenter;
-        juce::String displayHeaderRight = "LCD";
-        bool usePresetLayout = false;
-        int presetIndex = audioProcessor.getCurrentProgram();
-        int totalPrograms = audioProcessor.getNumPrograms();
-
-        if (! transientOsdActive || displayValue.isEmpty())
-        {
-            displayTitle = virusPanelModeIndex == 1 ? "MULTI" : "SINGLE";
-            displayValue = audioProcessor.getProgramName (presetIndex);
-            if (displayValue.isEmpty())
-                displayValue = "Init Preset";
-            const auto presetInfo = virusPresetDisplayInfo (audioProcessor, displayValue, presetIndex, totalPrograms);
-            displayHeaderCenter = "CAT:" + presetInfo.categoryCode;
-            displayHeaderRight = presetInfo.bankLabel + " " + presetInfo.slotLabel;
-            displayDetail = presetInfo.descriptorA + "|" + presetInfo.descriptorB + "|" + presetInfo.descriptorC;
-            usePresetLayout = true;
-        }
-        else if (displayTitle == "SINGLE" || displayTitle == "MULTI")
-        {
-            const auto presetInfo = virusPresetDisplayInfo (audioProcessor, displayValue, presetIndex, totalPrograms);
-            displayHeaderCenter = "CAT:" + presetInfo.categoryCode;
-            displayHeaderRight = presetInfo.bankLabel + " " + presetInfo.slotLabel;
-            usePresetLayout = true;
-        }
-
-        auto baseBounds = choiceCards[0]->getBounds();
-        if (! baseBounds.isEmpty() && ! displayValue.isEmpty())
-        {
-            auto osdBounds = baseBounds.getIntersection (getLocalBounds().reduced (2));
-
-            if (! osdBounds.isEmpty())
-            {
-                auto bezelBounds = osdBounds.toFloat();
-                const auto bezelCorner = scaledFloat (6.0f, uiScale);
-                g.setColour (juce::Colour::fromRGB (43, 47, 52).withAlpha (showBackground ? 0.94f : 0.98f));
-                g.fillRoundedRectangle (bezelBounds, bezelCorner);
-                g.setColour (juce::Colour::fromRGB (12, 14, 18).withAlpha (0.85f));
-                g.drawRoundedRectangle (bezelBounds, bezelCorner, scaledFloat (1.2f, uiScale));
-
-                auto lcdBounds = bezelBounds.reduced (scaledFloat (5.0f, uiScale), scaledFloat (4.0f, uiScale));
-                juce::ColourGradient lcdFill (juce::Colour::fromRGB (230, 233, 235), lcdBounds.getCentreX(), lcdBounds.getY(),
-                                              juce::Colour::fromRGB (198, 204, 207), lcdBounds.getCentreX(), lcdBounds.getBottom(), false);
-                g.setGradientFill (lcdFill);
-                g.fillRoundedRectangle (lcdBounds, scaledFloat (2.5f, uiScale));
-                g.setColour (juce::Colour::fromRGB (88, 94, 100).withAlpha (0.95f));
-                g.drawRoundedRectangle (lcdBounds, scaledFloat (2.5f, uiScale), scaledFloat (1.0f, uiScale));
-
-                for (float y = lcdBounds.getY() + scaledFloat (3.0f, uiScale); y < lcdBounds.getBottom(); y += scaledFloat (3.4f, uiScale))
-                {
-                    g.setColour (juce::Colour::fromRGB (248, 249, 250).withAlpha (0.08f));
-                    g.drawLine (lcdBounds.getX() + scaledFloat (2.0f, uiScale), y,
-                                lcdBounds.getRight() - scaledFloat (2.0f, uiScale), y,
-                                scaledFloat (0.45f, uiScale));
-                }
-
-                auto textArea = lcdBounds.toNearestInt().reduced (scaledInt (7.0f, uiScale), scaledInt (4.0f, uiScale));
-                auto header = textArea.removeFromTop (scaledInt (9.0f, uiScale));
-                auto detailBounds = textArea.removeFromBottom (scaledInt (10.0f, uiScale));
-                auto valueBounds = textArea;
-
-                g.setColour (juce::Colour::fromRGB (52, 58, 62));
-                g.setFont (juce::Font (juce::FontOptions { 5.2f * uiScale, juce::Font::bold }));
-                if (usePresetLayout)
-                {
-                    auto leftHeader = header.removeFromLeft (scaledInt (32.0f, uiScale));
-                    auto rightHeader = header.removeFromRight (scaledInt (34.0f, uiScale));
-                    g.drawFittedText (displayTitle, leftHeader, juce::Justification::centredLeft, 1);
-                    g.drawFittedText (displayHeaderCenter, header, juce::Justification::centred, 1);
-                    g.drawFittedText (displayHeaderRight, rightHeader, juce::Justification::centredRight, 1);
-                }
-                else
-                {
-                    g.drawFittedText (displayTitle, header, juce::Justification::centredLeft, 1);
-                    g.drawFittedText (displayHeaderRight, header.removeFromRight (scaledInt (26.0f, uiScale)), juce::Justification::centredRight, 1);
-                }
-
-                const float valueFontSize = displayValue.length() > 18 ? 9.0f : 12.8f;
-                g.setFont (juce::Font (juce::FontOptions { valueFontSize * uiScale, juce::Font::bold }));
-                g.setColour (juce::Colour::fromRGB (66, 69, 72));
-                g.drawFittedText (displayValue, valueBounds, juce::Justification::centredLeft, 1);
-
-                if (displayDetail.isNotEmpty())
-                {
-                    g.setFont (juce::Font (juce::FontOptions { 5.5f * uiScale, juce::Font::plain }));
-                    g.setColour (juce::Colour::fromRGB (74, 78, 82));
-                    if (usePresetLayout && displayDetail.containsChar ('|'))
-                    {
-                        auto detailParts = juce::StringArray::fromTokens (displayDetail, "|", "");
-                        while (detailParts.size() < 3)
-                            detailParts.add ({});
-
-                        auto leftThird = detailBounds.removeFromLeft (detailBounds.getWidth() / 3);
-                        auto middleThird = detailBounds.removeFromLeft (detailBounds.getWidth() / 2);
-                        g.drawFittedText (detailParts[0], leftThird, juce::Justification::centredLeft, 1);
-                        g.drawFittedText (detailParts[1], middleThird, juce::Justification::centred, 1);
-                        g.drawFittedText (detailParts[2], detailBounds, juce::Justification::centredRight, 1);
-                    }
-                    else
-                    {
-                        g.drawFittedText (displayDetail, detailBounds, juce::Justification::centredLeft, 1);
-                    }
-                }
-            }
-        }
-    }
-}
-
-void AdvancedVSTiAudioProcessorEditor::resized()
-{
-    nativeFxVisualizerBounds = {};
-
-    if (isTribute303())
-    {
-        const auto uiScale = juce::jlimit (0.75f, 1.6f, juce::jmin (getWidth() / 1020.0f, getHeight() / 430.0f));
-        const auto s = [uiScale] (float value) { return scaledInt (value, uiScale); };
-        badgeLabel.setFont (juce::Font (11.0f * uiScale, juce::Font::bold));
-        titleLabel.setFont (juce::Font (30.0f * uiScale, juce::Font::bold));
-        subtitleLabel.setFont (juce::Font (13.0f * uiScale, juce::Font::plain));
-        for (auto* card : knobCards)
-            card->setScale (uiScale);
-        for (auto* card : choiceCards)
-            card->setScale (uiScale);
-
-        auto area = getLocalBounds().reduced (s (28.0f));
-        auto hero = area.removeFromTop (s (84.0f));
-
-        auto titleArea = hero.removeFromLeft (juce::jmin (s (460.0f), juce::jmax (s (340.0f), hero.getWidth() - s (220.0f))));
-        badgeLabel.setBounds (titleArea.removeFromTop (s (18.0f)));
-        titleLabel.setBounds (titleArea.removeFromTop (s (38.0f)));
-        subtitleLabel.setBounds (titleArea.removeFromTop (s (28.0f)));
-
-        if (! choiceCards.isEmpty())
-        {
-            auto choiceArea = hero.reduced (0, s (6.0f));
-            const int spacing = s (10.0f);
-            const int columns = juce::jmax (1, choiceCards.size());
-            const int cardWidth = (choiceArea.getWidth() - (spacing * (columns - 1))) / columns;
-            for (int index = 0; index < choiceCards.size(); ++index)
-            {
-                choiceCards[index]->setBounds (choiceArea.removeFromLeft (cardWidth));
-                if (index + 1 < choiceCards.size())
-                    choiceArea.removeFromLeft (spacing);
-            }
-        }
-
-        area.removeFromTop (s (8.0f));
-        const int spacing = s (10.0f);
-        const int knobCount = knobCards.size();
-        const int cardWidth = knobCount > 0 ? (area.getWidth() - ((knobCount - 1) * spacing)) / knobCount : area.getWidth();
-        const int cardHeight = s (188.0f);
-        int x = area.getX();
-        for (auto* card : knobCards)
-        {
-            card->setBounds (x, area.getY(), cardWidth, cardHeight);
-            x += cardWidth + spacing;
-        }
-        return;
-    }
-
-    if (isTribute909() && ! usesFixedInstrumentLayout())
-    {
-        if (backgroundImage.isValid())
-        {
-            // Fixed 1120x460 image overlay — absolute pixel positions, no labels
-            constexpr int ks = 65;  // knob size in logical pixels
-            for (auto* card : knobCards)
-                card->setScale (1.0f);
-            for (auto* card : choiceCards)
-                card->setBounds ({});
-            badgeLabel.setBounds ({});
-            titleLabel.setBounds ({});
-            subtitleLabel.setBounds ({});
-
-            // Knob center rows
-            constexpr int r1 = 147;  // top row center Y
-            constexpr int r2 = 242;  // bottom row center Y
-
-            auto place = [&] (int idx, int cx, int cy)
-            {
-                if (juce::isPositiveAndBelow (idx, knobCards.size()))
-                    knobCards[idx]->setBounds (cx - ks / 2, cy - ks / 2, ks, ks);
-            };
-
-            // Master (0-3): Accent, Volume, Tone, Noise
-            place (0,  42, r1);  place (1,  90, r1);
-            place (2,  42, r2);  place (3,  90, r2);
-            // Bass Drum (4-7): Tune, Level (top), Attack, Decay (bottom)
-            place (4, 165, r1);  place (5, 212, r1);
-            place (6, 165, r2);  place (7, 212, r2);
-            // Snare (8-11): Tune, Level (top), Tone, Snappy (bottom)
-            place (8,  283, r1);  place (9,  330, r1);
-            place (10, 283, r2);  place (11, 330, r2);
-            // Low Tom (12-14): Tune, Level (top), Decay (bottom, centred)
-            place (12, 400, r1);  place (13, 447, r1);
-            place (14, 423, r2);
-            // Mid Tom (15-17): Tune, Level (top), Decay (bottom, centred)
-            place (15, 512, r1);  place (16, 559, r1);
-            place (17, 535, r2);
-            // Hi Tom (18-20): Tune, Level (top), Decay (bottom, centred)
-            place (18, 616, r1);  place (19, 654, r1);
-            place (20, 635, r2);
-            // Rim (21), Clap (22)
-            place (21, 717, r1);
-            place (22, 788, r1);
-            // Hi Hat (23-26): CH Lv, OH Lv (top), CH Dec, OH Dec (bottom)
-            place (23, 856, r1);  place (24, 900, r1);
-            place (25, 856, r2);  place (26, 900, r2);
-            // Cymbal (27-30): Crash Lv, Ride Lv (top), Crash Tun, Ride Tun (bottom)
-            place (27,  989, r1);  place (28, 1064, r1);
-            place (29,  989, r2);  place (30, 1064, r2);
-            // Percussion 31-34 (Cowbell/Clave/Maraca/Perc): hide — no panel area on image
-            for (int idx = 31; idx <= 34; ++idx)
-                if (juce::isPositiveAndBelow (idx, knobCards.size()))
-                    knobCards[idx]->setBounds ({});
-
-            return;
-        }
-
-        const auto uiScale = juce::jlimit (0.72f, 1.45f, juce::jmin (getWidth() / 1120.0f, getHeight() / 640.0f));
-        const auto s = [uiScale] (float value) { return scaledInt (value, uiScale); };
-        badgeLabel.setFont (juce::Font (11.0f * uiScale, juce::Font::bold));
-        titleLabel.setFont (juce::Font (28.0f * uiScale, juce::Font::bold));
-        subtitleLabel.setFont (juce::Font (13.0f * uiScale, juce::Font::plain));
-        for (auto* card : knobCards)
-            card->setScale (uiScale);
-        for (auto* card : choiceCards)
-            card->setScale (uiScale);
-
-        // Match paint() coordinate system exactly
-        auto frame = getLocalBounds().reduced (s (12.0f));
-        auto hero = frame.removeFromTop (s (82.0f));
-
-        // Paint draws "TR-909" and "RHYTHM COMPOSER" in top 38px of hero;
-        // place labels in the remaining hero space below that
-        auto labelArea = hero;
-        labelArea.removeFromTop (s (38.0f));
-        badgeLabel.setBounds ({});
-        titleLabel.setBounds (labelArea.removeFromTop (s (24.0f)).reduced (s (10.0f), 0));
-        subtitleLabel.setBounds (labelArea.reduced (s (10.0f), 0));
-
-        // Surface layout matching paint() exactly (step strip is purely decorative)
-        auto surface = frame.reduced (s (10.0f));
-        surface.removeFromTop (s (70.0f));
-        auto bottomDecor = surface.removeFromBottom (s (82.0f));
-        auto topControls = surface;
-
-        auto leftRail = topControls.removeFromLeft (s (180.0f));
-        topControls.removeFromLeft (s (6.0f));
-
-        const int gap = s (6.0f);
-        const float ratioSum = 1.55f + 1.55f + 1.15f + 1.15f + 1.15f + 0.95f + 1.55f + 1.55f;
-        const int unit = juce::roundToInt ((topControls.getWidth() - gap * 7) / ratioSum);
-        auto kickArea = topControls.removeFromLeft (juce::roundToInt (unit * 1.55f));
-        topControls.removeFromLeft (gap);
-        auto snareArea = topControls.removeFromLeft (juce::roundToInt (unit * 1.55f));
-        topControls.removeFromLeft (gap);
-        auto lowTomArea = topControls.removeFromLeft (juce::roundToInt (unit * 1.15f));
-        topControls.removeFromLeft (gap);
-        auto midTomArea = topControls.removeFromLeft (juce::roundToInt (unit * 1.15f));
-        topControls.removeFromLeft (gap);
-        auto highTomArea = topControls.removeFromLeft (juce::roundToInt (unit * 1.15f));
-        topControls.removeFromLeft (gap);
-        auto rimClapArea = topControls.removeFromLeft (juce::roundToInt (unit * 0.95f));
-        topControls.removeFromLeft (gap);
-        auto hatArea = topControls.removeFromLeft (juce::roundToInt (unit * 1.55f));
-        topControls.removeFromLeft (gap);
-        auto cymbalArea = topControls;
-
-        auto presetArea = bottomDecor.removeFromLeft (juce::jmin (s (290.0f), juce::roundToInt (bottomDecor.getWidth() * 0.31f)));
-        bottomDecor.removeFromLeft (s (6.0f));
-        auto extrasArea = bottomDecor;
-
-        auto layoutGroup = [&] (juce::Rectangle<int> bounds, std::initializer_list<int> indices, int columns)
-        {
-            auto inner = bounds.reduced (s (4.0f));
-            inner.removeFromTop (s (18.0f));
-            const int count = static_cast<int> (indices.size());
-            if (count <= 0 || columns <= 0)
-                return;
-
-            const int spacing = s (3.0f);
-            const int rows = (count + columns - 1) / columns;
-            const int cellWidth = (inner.getWidth() - spacing * (columns - 1)) / columns;
-            const int cellHeight = (inner.getHeight() - spacing * (rows - 1)) / juce::jmax (1, rows);
-
-            int localIndex = 0;
-            for (int knobIndex : indices)
-            {
-                if (! juce::isPositiveAndBelow (knobIndex, knobCards.size()))
-                    continue;
-
-                const int row = localIndex / columns;
-                const int column = localIndex % columns;
-                int x = inner.getX() + column * (cellWidth + spacing);
-                const int y = inner.getY() + row * (cellHeight + spacing);
-                int width = cellWidth;
-
-                const bool singleInLastRow = (count % columns) == 1 && row == rows - 1 && column == 0;
-                if (singleInLastRow)
-                    x = inner.getX() + (inner.getWidth() - cellWidth) / 2;
-
-                knobCards[knobIndex]->setBounds (x, y, width, cellHeight);
-                ++localIndex;
-            }
-        };
-
-        layoutGroup (leftRail, { 0, 1, 2, 3 }, 2);
-        layoutGroup (kickArea, { 4, 5, 6, 7 }, 2);
-        layoutGroup (snareArea, { 8, 9, 10, 11 }, 2);
-        layoutGroup (lowTomArea, { 12, 13, 14 }, 2);
-        layoutGroup (midTomArea, { 15, 16, 17 }, 2);
-        layoutGroup (highTomArea, { 18, 19, 20 }, 2);
-        layoutGroup (rimClapArea, { 21, 22 }, 2);
-        layoutGroup (hatArea, { 23, 24, 25, 26 }, 2);
-        layoutGroup (cymbalArea, { 27, 28, 29, 30 }, 2);
-        layoutGroup (extrasArea, { 31, 32, 33, 34 }, 4);
-
-        if (choiceCards.size() >= 1)
-        {
-            auto choices = presetArea.reduced (s (6.0f));
-            const int spacing = s (6.0f);
-            const int cardHeight = (choices.getHeight() - spacing) / 2;
-            choiceCards[0]->setBounds (choices.removeFromTop (cardHeight));
-            if (choiceCards.size() >= 2)
-            {
-                choices.removeFromTop (spacing);
-                choiceCards[1]->setBounds (choices.removeFromTop (cardHeight));
-            }
-        }
-
-        for (auto* pad : drumPads)
-            pad->setBounds ({});
-
-        return;
-    }
-
-    if (isTributeVirus())
-    {
-        for (auto* card : knobCards)
-            card->setScale (1.0f);
-        for (auto* card : choiceCards)
-            card->setScale (1.0f);
-        if (virusKeyboardToggle != nullptr)
-        {
-            virusKeyboardToggle->setScale (0.82f);
-            virusKeyboardToggle->setBounds (8, 8, 28, 16);
-        }
-
-        badgeLabel.setBounds ({});
-        titleLabel.setBounds ({});
-        subtitleLabel.setBounds ({});
-
-        auto placeChoice = [&] (int index, juce::Rectangle<int> bounds)
-        {
-            if (juce::isPositiveAndBelow (index, choiceCards.size()))
-                choiceCards[index]->setBounds (bounds);
-        };
-
-        auto placeVirusPanelButton = [this] (const juce::String& key, juce::Rectangle<int> bounds)
-        {
-            if (auto* button = findVirusPanelButton (key))
-                button->setBounds (bounds);
-        };
-
-        auto clearUnused = [&]
-        {
-            for (int index = 0; index < choiceCards.size(); ++index)
-                choiceCards[index]->setBounds ({});
-            for (int index = 0; index < knobCards.size(); ++index)
-                knobCards[index]->setBounds ({});
-            for (auto* button : virusPanelButtons)
-                button->setBounds ({});
-        };
-        clearUnused();
-
-        auto layoutGrid = [&] (juce::Rectangle<int> bounds, std::initializer_list<int> indices, int columns, int horizontalGap, int verticalGap)
-        {
-            if (indices.size() == 0 || columns <= 0)
-                return;
-
-            const int count = static_cast<int> (indices.size());
-            const int rows = juce::jmax (1, (count + columns - 1) / columns);
-            const int totalWidth = kVirusKnobWidth * columns + horizontalGap * (columns - 1);
-            const int totalHeight = kVirusKnobHeight * rows + verticalGap * (rows - 1);
-            auto grid = juce::Rectangle<int> (totalWidth, totalHeight).withCentre (bounds.getCentre());
-
-            int localIndex = 0;
-            for (int knobIndex : indices)
-            {
-                if (! juce::isPositiveAndBelow (knobIndex, knobCards.size()))
-                    continue;
-
-                const int row = localIndex / columns;
-                const int column = localIndex % columns;
-                knobCards[knobIndex]->setBounds (grid.getX() + column * (kVirusKnobWidth + horizontalGap),
-                                                 grid.getY() + row * (kVirusKnobHeight + verticalGap),
-                                                 kVirusKnobWidth,
-                                                 kVirusKnobHeight);
-                ++localIndex;
-            }
-        };
-
-        auto placeKnobRow = [this] (std::initializer_list<int> indices, int startX, int y, int gap)
-        {
-            int localIndex = 0;
-            for (int knobIndex : indices)
-            {
-                if (! juce::isPositiveAndBelow (knobIndex, knobCards.size()))
-                    continue;
-
-                knobCards[knobIndex]->setBounds (startX + localIndex * (kVirusKnobWidth + gap),
-                                                 y,
-                                                 kVirusKnobWidth,
-                                                 kVirusKnobHeight);
-                ++localIndex;
-            }
-        };
-
-        auto placeKnobByCentre = [this] (int knobIndex, int centreX, int centreY)
-        {
-            if (! juce::isPositiveAndBelow (knobIndex, knobCards.size()))
-                return;
-
-            knobCards[knobIndex]->setBounds (centreX - (kVirusKnobWidth / 2),
-                                             centreY - (kVirusKnobHeight / 2),
-                                             kVirusKnobWidth,
-                                             kVirusKnobHeight);
-        };
-
-        placeKnobByCentre (0, 40, 98);
-        placeKnobByCentre (3, 354, 99);
-
-        placeKnobByCentre (7, 428, 98);
-        placeKnobByCentre (15, 498, 98);
-        placeKnobByCentre (8, 566, 98);
-        placeKnobByCentre (16, 639, 98);
-        placeKnobByCentre (13, 639, 176);
-
-        placeKnobByCentre (9, 722, 98);
-        placeKnobByCentre (10, 722, 177);
-        placeKnobByCentre (12, 722, 287);
-
-        placeKnobByCentre (17, 798, 97);
-        placeKnobByCentre (18, 865, 98);
-        placeKnobByCentre (19, 928, 97);
-        placeKnobByCentre (21, 995, 97);
-        placeKnobByCentre (20, 798, 177);
-        placeKnobByCentre (22, 799, 278);
-        placeKnobByCentre (23, 863, 278);
-        placeKnobByCentre (24, 929, 278);
-        placeKnobByCentre (25, 992, 278);
-
-        if (juce::isPositiveAndBelow (0, choiceCards.size()))
-        {
-            choiceCards[0]->setBounds ({ 385, 244, 228, 63 });
-            choiceCards[0]->setVisible (false);
-        }
-        layoutGrid ({ 393, 349, 210, kVirusKnobHeight }, { 30, 31, 32 }, 3, 20, 0);
-        placeKnobByCentre (35, 122, 288);
-        placeKnobByCentre (36, 192, 288);
-        placeKnobByCentre (37, 259, 287);
-        placeKnobByCentre (33, 121, 375);
-        placeKnobByCentre (34, 190, 375);
-        placeKnobByCentre (11, 722, 373);
-        placeKnobByCentre (26, 799, 371);
-        placeKnobByCentre (27, 863, 371);
-        placeKnobByCentre (28, 929, 371);
-        placeKnobByCentre (29, 992, 371);
-
-        placeVirusPanelButton ("arpEdit", { 25, 153, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("arpOn", { 54, 153, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("matrixDest", { 101, 87, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("matrixSource", { 131, 87, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("matrixSelect", { 101, 163, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("matrixSlot1", { 133, 140, 14, 10 });
-        placeVirusPanelButton ("matrixSlot2", { 133, 151, 14, 10 });
-        placeVirusPanelButton ("matrixSlot3", { 133, 162, 14, 10 });
-        placeVirusPanelButton ("matrixSlot4", { 133, 173, 14, 10 });
-        placeVirusPanelButton ("matrixSlot5", { 133, 184, 14, 10 });
-        placeVirusPanelButton ("matrixSlot6", { 133, 195, 14, 10 });
-        placeVirusPanelButton ("modLfo1", { 187, 149, 20, 12 });
-        placeVirusPanelButton ("modLfo2", { 262, 149, 20, 12 });
-        placeVirusPanelButton ("modLfo3", { 347, 150, 20, 12 });
-        placeVirusPanelButton ("modEdit", { 181, 75, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("modEnvMode", { 210, 75, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("modShape", { 260, 75, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("modSelect", { 183, 164, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("modAssign", { 260, 164, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("modSelectRight", { 341, 164, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("oscLed1", { 406, 141, 16, 10 });
-        placeVirusPanelButton ("oscLed2", { 437, 141, 16, 10 });
-        placeVirusPanelButton ("oscLed3", { 468, 141, 16, 10 });
-        placeVirusPanelButton ("oscSelect", { 398, 152, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("oscEdit", { 427, 152, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("osc3On", { 459, 152, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("mono", { 540, 152, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("syncPanel", { 570, 152, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("fxSelectA", { 25, 271, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("fxEditA", { 58, 271, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("fxSelectB", { 26, 357, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("fxEditB", { 59, 357, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("fxDelay", { 28, 242, 24, 14 });
-        placeVirusPanelButton ("fxReverb", { 80, 242, 24, 14 });
-        placeVirusPanelButton ("fxLowEq", { 132, 242, 24, 14 });
-        placeVirusPanelButton ("fxMidEq", { 184, 242, 24, 14 });
-        placeVirusPanelButton ("fxHighEq", { 236, 242, 24, 14 });
-        placeVirusPanelButton ("fxDistortion", { 24, 325, 24, 14 });
-        placeVirusPanelButton ("fxCharacter", { 78, 325, 24, 14 });
-        placeVirusPanelButton ("fxChorus", { 132, 325, 24, 14 });
-        placeVirusPanelButton ("fxPhaser", { 186, 325, 24, 14 });
-        placeVirusPanelButton ("fxOthers", { 240, 325, 24, 14 });
-        placeVirusPanelButton ("transposeDown", { 232, 354, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("transposeUp", { 263, 354, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("displayExit", { 312, 225, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("displayTap", { 342, 225, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("displayEdit", { 312, 266, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("displayConfig", { 342, 266, kVirusSquareButtonSize, 45 });
-        placeVirusPanelButton ("displayStore", { 312, 322, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("displayUndo", { 342, 322, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("displayShift", { 312, 367, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("displaySearch", { 342, 367, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("partLeft", { 617, 226, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("part", { 647, 226, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("multi", { 617, 275, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("single", { 647, 275, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("parameters", { 617, 322, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("parametersNext", { 647, 322, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("valueProgram", { 617, 367, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("valueProgramNext", { 647, 367, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("filterEdit", { 832, 164, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("filter1Focus", { 861, 164, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("filterMode", { 931, 164, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("filter2Focus", { 963, 164, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("filterSelect", { 993, 164, kVirusSquareButtonSize, kVirusSquareButtonSize });
-        placeVirusPanelButton ("filter1ActiveLed", { 960, 152, 12, 10 });
-        placeVirusPanelButton ("filter2ActiveLed", { 990, 152, 12, 10 });
-        placeVirusPanelButton ("filter1ModeLp", { 893, 146, 12, 10 });
-        placeVirusPanelButton ("filter1ModeHp", { 893, 160, 12, 10 });
-        placeVirusPanelButton ("filter1ModeBp", { 893, 174, 12, 10 });
-        placeVirusPanelButton ("filter1ModeBs", { 893, 188, 12, 10 });
-        placeVirusPanelButton ("filter2ModeLp", { 918, 146, 12, 10 });
-        placeVirusPanelButton ("filter2ModeHp", { 918, 160, 12, 10 });
-        placeVirusPanelButton ("filter2ModeBp", { 918, 174, 12, 10 });
-        placeVirusPanelButton ("filter2ModeBs", { 918, 188, 12, 10 });
-
-        if (virusKeyboard != nullptr)
-        {
-            if (virusKeyboardVisible)
-                virusKeyboard->setBounds (12, kVirusTemplateHeight + 8, getWidth() - 24, kVirusKeyboardExtraHeight - 18);
-            else
-                virusKeyboard->setBounds ({});
-        }
-
-        for (auto* pad : drumPads)
-            pad->setBounds ({});
-        return;
-    }
-
-    if (virusKeyboardToggle != nullptr)
-        virusKeyboardToggle->setBounds ({});
-    if (virusKeyboard != nullptr)
-        virusKeyboard->setBounds ({});
-    if (standaloneKeyboardToggle != nullptr && ! usesStandalonePreviewKeyboard())
-        standaloneKeyboardToggle->setBounds ({});
-    if (standaloneKeyboard != nullptr && (! usesStandalonePreviewKeyboard() || ! standaloneKeyboardVisible))
-        standaloneKeyboard->setBounds ({});
-
-    if (usesFixedInstrumentLayout())
-    {
-        for (auto* card : knobCards)
-            card->setScale (1.0f);
-        for (auto* card : choiceCards)
-        {
-            card->setScale (1.0f);
-            card->setVisible (true);
-        }
-        for (auto* band : graphicEqBandControls)
-        {
-            band->setScale (1.0f);
-            band->setVisible (isGraphicEqPlugin());
-        }
-        for (auto* band : parametricEqBandControls)
-        {
-            band->setScale (1.0f);
-            band->setVisible (isParametricEqPlugin());
-        }
-
-        const bool drumFixedLayout = isTribute909();
-        const bool nativeFxLayout = audioProcessor.isNativeFxFlavor();
-        const int heroHeight = nativeFxLayout ? kFixedInstrumentFxHeroHeight : kFixedInstrumentHeroHeight;
-        const int heroGap = nativeFxLayout ? kFixedInstrumentFxHeroGap : kFixedInstrumentHeroGap;
-        const auto pluginName = normalizedPluginName (audioProcessor);
-        const int nativeVisualizerHeight = nativeFxLayout ? nativeFxVisualizerHeightForPluginName (pluginName) : 0;
-        auto layoutBounds = getLocalBounds();
-        juce::Rectangle<int> standaloneKeyboardArea;
-        if (usesStandalonePreviewKeyboard() && standaloneKeyboardVisible)
-            standaloneKeyboardArea = layoutBounds.removeFromBottom (kStandaloneKeyboardExtraHeight);
-
-        auto area = layoutBounds.reduced (kFixedInstrumentOuterPadding);
-        auto hero = area.removeFromTop (drumFixedLayout ? kFixedDrumHeroHeight : heroHeight);
-        if (standaloneKeyboardToggle != nullptr && usesStandalonePreviewKeyboard())
-        {
-            const auto buttonSize = 28;
-            auto toggleBounds = hero.removeFromRight (buttonSize + 10).removeFromTop (buttonSize);
-            standaloneKeyboardToggle->setBounds (toggleBounds.withSizeKeepingCentre (buttonSize, buttonSize));
-        }
-        else if (standaloneKeyboardToggle != nullptr)
-        {
-            standaloneKeyboardToggle->setBounds ({});
-        }
-
-        badgeLabel.setFont (juce::Font (drumFixedLayout ? 11.0f : (nativeFxLayout ? 11.0f : 12.0f), juce::Font::bold));
-        titleLabel.setFont (juce::Font (drumFixedLayout ? 24.0f : (nativeFxLayout ? 22.0f : 28.0f), juce::Font::bold));
-        subtitleLabel.setFont (juce::Font (drumFixedLayout ? 12.0f : (nativeFxLayout ? 12.0f : 13.0f), juce::Font::plain));
-        auto heroText = hero.withTrimmedRight (isTribute909() ? 0 : 252);
-        badgeLabel.setBounds (heroText.removeFromTop (18));
-        titleLabel.setBounds (heroText.removeFromTop (drumFixedLayout ? 30 : (nativeFxLayout ? 28 : 34)));
-        subtitleLabel.setBounds (heroText.removeFromTop (drumFixedLayout ? 22 : (nativeFxLayout ? 24 : 28)));
-        area.removeFromTop (drumFixedLayout ? kFixedDrumHeroGap : heroGap);
-
-        if (! choiceCards.isEmpty())
-        {
-            const int choiceWidth = drumFixedLayout ? kFixedDrumChoiceWidth : kFixedInstrumentChoiceWidth;
-            const int choiceHeight = drumFixedLayout ? kFixedDrumChoiceHeight : kFixedInstrumentChoiceHeight;
-            const int choiceGap = drumFixedLayout ? kFixedDrumChoiceGap : kFixedInstrumentChoiceGap;
-            const int choiceBottomGap = drumFixedLayout ? kFixedDrumChoiceBottomGap : kFixedInstrumentChoiceBottomGap;
-            const float choiceScale = drumFixedLayout ? 0.9f : 1.0f;
-            const int rowWidth = choiceCards.size() * choiceWidth
-                                 + (choiceCards.size() - 1) * choiceGap;
-            int x = area.getX() + (area.getWidth() - rowWidth) / 2;
-            for (auto* card : choiceCards)
-            {
-                card->setScale (choiceScale);
-                card->setBounds (x, area.getY(), choiceWidth, choiceHeight);
-                x += choiceWidth + choiceGap;
-            }
-            area.removeFromTop (choiceHeight + choiceBottomGap);
-        }
-
-        if (nativeFxLayout)
-        {
-            nativeFxVisualizerBounds = area.removeFromTop (nativeVisualizerHeight);
-            area.removeFromTop (kFixedInstrumentFxVisualizerGap);
-        }
-
-        if (isGraphicEqPlugin())
-        {
-            for (auto* band : parametricEqBandControls)
-                band->setBounds ({});
-
-            const auto modeParameter = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter ("GRAPHICEQMODE"));
-            const auto activeBandCount = graphicEqBandCountForModeIndex (modeParameter != nullptr ? modeParameter->getIndex() : 2);
-            auto bandArea = area.removeFromTop (kGraphicEqControlAreaHeight);
-            auto trimArea = area.removeFromTop (kFixedInstrumentKnobRowHeight);
-
-            bandArea.reduce (6, 0);
-            const int gap = activeBandCount >= 48 ? 3 : (activeBandCount >= 24 ? 5 : 9);
-            const int bandWidth = juce::jmax (18, (bandArea.getWidth() - gap * (activeBandCount - 1)) / juce::jmax (1, activeBandCount));
-            const int rowWidth = bandWidth * activeBandCount + gap * (activeBandCount - 1);
-            int x = bandArea.getX() + (bandArea.getWidth() - rowWidth) / 2;
-
-            for (int bandIndex = 0; bandIndex < graphicEqBandControls.size(); ++bandIndex)
-            {
-                auto* band = graphicEqBandControls[bandIndex];
-                if (bandIndex < activeBandCount)
-                {
-                    const bool showValue = activeBandCount <= 12;
-                    const int labelStride = activeBandCount <= 12 ? 1 : (activeBandCount == 24 ? 2 : 4);
-                    band->setBandLabel (formatEqFrequencyLabel (graphicEqBandFrequencyPreview (activeBandCount, bandIndex)));
-                    band->setBandLabelVisible (bandIndex % labelStride == 0 || bandIndex == activeBandCount - 1);
-                    band->setValueLabelVisible (showValue);
-                    band->setVisible (true);
-                    band->setBounds (x, bandArea.getY(), bandWidth, bandArea.getHeight());
-                    x += bandWidth + gap;
-                }
-                else
-                {
-                    band->setVisible (false);
-                    band->setBounds ({});
-                }
-            }
-
-            for (int index = 0; index < knobCards.size(); ++index)
-            {
-                if (index < 2)
-                {
-                    const int spacing = 44;
-                    const int rowWidthForKnobs = kVirusKnobWidth * 2 + spacing;
-                    const int startX = trimArea.getX() + (trimArea.getWidth() - rowWidthForKnobs) / 2;
-                    knobCards[index]->setBounds (startX + index * (kVirusKnobWidth + spacing),
-                                                 trimArea.getY(),
-                                                 kVirusKnobWidth,
-                                                 kVirusKnobHeight);
-                }
-                else
-                {
-                    knobCards[index]->setBounds ({});
-                }
-            }
-
-            for (auto* pad : drumPads)
-                pad->setBounds ({});
-            return;
-        }
-
-        if (isParametricEqPlugin())
-        {
-            for (auto* band : graphicEqBandControls)
-                band->setBounds ({});
-
-            const auto modeParameter = dynamic_cast<juce::AudioParameterChoice*> (audioProcessor.apvts.getParameter ("PARAMETRICEQMODE"));
-            const auto activeBandCount = parametricEqBandCountForModeIndex (modeParameter != nullptr ? modeParameter->getIndex() : 1);
-            auto bandArea = area.removeFromTop (kParametricEqControlAreaHeight);
-            auto trimArea = area.removeFromTop (kFixedInstrumentKnobRowHeight);
-
-            bandArea.reduce (8, 0);
-            const int gap = activeBandCount >= 7 ? 14 : 22;
-            const int bandWidth = juce::jmax (132, (bandArea.getWidth() - gap * (activeBandCount - 1)) / juce::jmax (1, activeBandCount));
-            const int rowWidth = bandWidth * activeBandCount + gap * (activeBandCount - 1);
-            int x = bandArea.getX() + (bandArea.getWidth() - rowWidth) / 2;
-
-            for (int bandIndex = 0; bandIndex < parametricEqBandControls.size(); ++bandIndex)
-            {
-                auto* band = parametricEqBandControls[bandIndex];
-                if (bandIndex < activeBandCount)
-                {
-                    band->setVisible (true);
-                    band->setBandTitle ("BAND " + juce::String (bandIndex + 1));
-                    band->setBounds (x, bandArea.getY(), bandWidth, bandArea.getHeight());
-                    x += bandWidth + gap;
-                }
-                else
-                {
-                    band->setVisible (false);
-                    band->setBounds ({});
-                }
-            }
-
-            for (int index = 0; index < knobCards.size(); ++index)
-            {
-                if (index < 2)
-                {
-                    const int spacing = 44;
-                    const int rowWidthForKnobs = kVirusKnobWidth * 2 + spacing;
-                    const int startX = trimArea.getX() + (trimArea.getWidth() - rowWidthForKnobs) / 2;
-                    knobCards[index]->setBounds (startX + index * (kVirusKnobWidth + spacing),
-                                                 trimArea.getY(),
-                                                 kVirusKnobWidth,
-                                                 kVirusKnobHeight);
-                }
-                else
-                {
-                    knobCards[index]->setBounds ({});
-                }
-            }
-
-            for (auto* pad : drumPads)
-                pad->setBounds ({});
-            return;
-        }
-
-        if (isTribute909())
-        {
-            auto clearUnused = [&]
-            {
-                for (auto* pad : drumPads)
-                    pad->setBounds ({});
-            };
-
-            const int masterWidth = fixedDrumSectionWidth (5);
-            const int kickWidth = fixedDrumSectionWidth (4);
-            const int snareWidth = fixedDrumSectionWidth (4);
-            const int lowTomWidth = fixedDrumSectionWidth (3);
-            const int midTomWidth = fixedDrumSectionWidth (3);
-            const int highTomWidth = fixedDrumSectionWidth (3);
-            const int rimClapWidth = fixedDrumSectionWidth (2);
-            const int hatWidth = fixedDrumSectionWidth (4);
-            const int cymbalWidth = fixedDrumSectionWidth (4);
-            const int percWidth = fixedDrumSectionWidth (4);
-
-            const int row1Width = masterWidth + kickWidth + snareWidth + (kFixedDrumSectionGap * 2);
-            const int row2Width = lowTomWidth + midTomWidth + highTomWidth + (kFixedDrumSectionGap * 2);
-            const int row3Width = rimClapWidth + hatWidth + cymbalWidth + percWidth + (kFixedDrumSectionGap * 3);
-
-            const int row1X = area.getX() + (area.getWidth() - row1Width) / 2;
-            const int row2X = area.getX() + (area.getWidth() - row2Width) / 2;
-            const int row3X = area.getX() + (area.getWidth() - row3Width) / 2;
-            const int row1Y = area.getY();
-            const int row2Y = row1Y + kFixedDrumSectionHeight + kFixedDrumSectionRowGap;
-            const int row3Y = row2Y + kFixedDrumSectionHeight + kFixedDrumSectionRowGap;
-
-            auto layoutSection = [this] (juce::Rectangle<int> bounds, std::initializer_list<int> indices)
-            {
-                auto inner = bounds.reduced (kFixedDrumSectionPaddingX, kFixedDrumSectionPaddingBottom);
-                inner.removeFromTop (kFixedDrumSectionPaddingTop);
-                const int count = static_cast<int> (indices.size());
-                if (count <= 0)
-                    return;
-
-                const int totalWidth = fixedDrumKnobRowWidth (count);
-                int x = inner.getX() + (inner.getWidth() - totalWidth) / 2;
-                const int knobY = inner.getY();
-
-                for (int knobIndex : indices)
-                {
-                    if (! juce::isPositiveAndBelow (knobIndex, knobCards.size()))
-                        continue;
-
-                    knobCards[knobIndex]->setBounds (x,
-                                                     knobY,
-                                                     kFixedDrumKnobWidth,
-                                                     kFixedDrumKnobHeight);
-                    x += kFixedDrumKnobWidth + kFixedDrumKnobVisualGap;
-                }
-            };
-
-            layoutSection ({ row1X, row1Y, masterWidth, kFixedDrumSectionHeight }, { 0, 1, 2, 3, 35 });
-            layoutSection ({ row1X + masterWidth + kFixedDrumSectionGap, row1Y, kickWidth, kFixedDrumSectionHeight }, { 4, 5, 6, 7 });
-            layoutSection ({ row1X + masterWidth + kickWidth + (kFixedDrumSectionGap * 2), row1Y, snareWidth, kFixedDrumSectionHeight }, { 8, 9, 10, 11 });
-
-            layoutSection ({ row2X, row2Y, lowTomWidth, kFixedDrumSectionHeight }, { 12, 13, 14 });
-            layoutSection ({ row2X + lowTomWidth + kFixedDrumSectionGap, row2Y, midTomWidth, kFixedDrumSectionHeight }, { 15, 16, 17 });
-            layoutSection ({ row2X + lowTomWidth + midTomWidth + (kFixedDrumSectionGap * 2), row2Y, highTomWidth, kFixedDrumSectionHeight }, { 18, 19, 20 });
-
-            layoutSection ({ row3X, row3Y, rimClapWidth, kFixedDrumSectionHeight }, { 21, 22 });
-            layoutSection ({ row3X + rimClapWidth + kFixedDrumSectionGap, row3Y, hatWidth, kFixedDrumSectionHeight }, { 23, 24, 25, 26 });
-            layoutSection ({ row3X + rimClapWidth + hatWidth + (kFixedDrumSectionGap * 2), row3Y, cymbalWidth, kFixedDrumSectionHeight }, { 27, 28, 29, 30 });
-            layoutSection ({ row3X + rimClapWidth + hatWidth + cymbalWidth + (kFixedDrumSectionGap * 3), row3Y, percWidth, kFixedDrumSectionHeight }, { 31, 32, 33, 34 });
-
-            clearUnused();
-            return;
-        }
-
-        for (auto* band : graphicEqBandControls)
-            band->setBounds ({});
-        for (auto* band : parametricEqBandControls)
-            band->setBounds ({});
-
-        const int knobColumns = fixedInstrumentKnobColumns (knobCards.size());
-        const int knobRows = juce::jmax (1, (knobCards.size() + knobColumns - 1) / knobColumns);
-        int knobIndex = 0;
-        int rowY = area.getY();
-        for (int row = 0; row < knobRows; ++row)
-        {
-            const int rowCount = juce::jmin (knobColumns, knobCards.size() - knobIndex);
-            const int rowWidth = fixedInstrumentKnobRowWidth (rowCount);
-            int x = area.getX() + (area.getWidth() - rowWidth) / 2;
-
-            for (int column = 0; column < rowCount; ++column)
-            {
-                knobCards[knobIndex]->setBounds (x,
-                                                 rowY,
-                                                 kVirusKnobWidth,
-                                                 kVirusKnobHeight);
-                x += kVirusKnobWidth + kFixedInstrumentKnobVisualGap;
-                ++knobIndex;
-            }
-
-            rowY += kFixedInstrumentKnobRowHeight + kFixedInstrumentKnobRowGap;
-        }
-
-        for (auto* pad : drumPads)
-            pad->setBounds ({});
-
-        if (standaloneKeyboard != nullptr)
-        {
-            if (standaloneKeyboardVisible && ! standaloneKeyboardArea.isEmpty())
-                standaloneKeyboard->setBounds (standaloneKeyboardArea.reduced (kFixedInstrumentOuterPadding, 10));
-            else
-                standaloneKeyboard->setBounds ({});
-        }
-        return;
-    }
-
-    if (usesDrumPadLayout())
-    {
-        const bool vecPadLayout = audioProcessor.isVec1DrumPadFlavor();
-        const auto uiScale = vecPadLayout
-                                 ? juce::jlimit (0.72f, 1.15f, juce::jmin (getWidth() / 1280.0f, getHeight() / 900.0f))
-                                 : juce::jlimit (0.8f, 1.4f, juce::jmin (getWidth() / 1180.0f, getHeight() / 860.0f));
-        badgeLabel.setFont (juce::Font ((vecPadLayout ? 10.0f : 11.0f) * uiScale, juce::Font::bold));
-        titleLabel.setFont (juce::Font ((vecPadLayout ? 24.0f : 28.0f) * uiScale, juce::Font::bold));
-        subtitleLabel.setFont (juce::Font ((vecPadLayout ? 11.5f : 13.0f) * uiScale, juce::Font::plain));
-        for (auto* card : knobCards)
-            card->setScale (uiScale);
-        for (auto* card : choiceCards)
-            card->setScale (uiScale);
-
-        auto area = getLocalBounds().reduced (isTribute909() ? 26 : (vecPadLayout ? 18 : 22));
-        auto hero = area.removeFromTop (isTribute909() ? 88 : (vecPadLayout ? 82 : 96));
-        badgeLabel.setBounds (hero.removeFromTop (18));
-        titleLabel.setBounds (hero.removeFromTop (isTribute909() ? 40 : (vecPadLayout ? 32 : 36)));
-        subtitleLabel.setBounds (hero.removeFromTop (vecPadLayout ? 28 : 36));
-        area.removeFromTop (vecPadLayout ? 4 : (isTribute909() ? 18 : 10));
-
-        if (! vecPadLayout)
-        {
-            auto controlBand = area.removeFromTop (isTribute909() ? 164 : 204);
-            if (! choiceCards.isEmpty())
-            {
-                auto choiceArea = controlBand.removeFromLeft (isTribute909() ? juce::jmin (258, juce::jmax (228, getWidth() / 5))
-                                                                             : juce::jmin (300, juce::jmax (250, getWidth() / 4)));
-                const int spacing = isTribute909() ? 10 : 12;
-                const int cardHeight = (choiceArea.getHeight() - (spacing * (choiceCards.size() - 1))) / juce::jmax (1, choiceCards.size());
-                for (int index = 0; index < choiceCards.size(); ++index)
-                {
-                    choiceCards[index]->setBounds (choiceArea.removeFromTop (cardHeight));
-                    if (index + 1 < choiceCards.size())
-                        choiceArea.removeFromTop (spacing);
-                }
-                controlBand.removeFromLeft (isTribute909() ? 12 : 18);
-            }
-
-            if (! knobCards.isEmpty())
-            {
-                const int spacing = isTribute909() ? 10 : 14;
-                const int cardWidth = (controlBand.getWidth() - (spacing * (knobCards.size() - 1))) / juce::jmax (1, knobCards.size());
-                for (int index = 0; index < knobCards.size(); ++index)
-                {
-                    knobCards[index]->setBounds (controlBand.removeFromLeft (cardWidth));
-                    if (index + 1 < knobCards.size())
-                        controlBand.removeFromLeft (spacing);
-                }
-            }
-
-            area.removeFromTop (isTribute909() ? 14 : 18);
-        }
-
-        auto padArea = area;
-        const int spacing = vecPadLayout ? 10 : (isTribute909() ? 10 : 14);
-        const int columns = vecPadLayout ? 5 : (isTribute909() ? 5 : 4);
-        const int rows = vecPadLayout ? juce::jmax (1, (drumPads.size() + columns - 1) / columns)
-                                      : (isTribute909() ? 3 : 4);
-        const int padWidth = juce::jmax (80, (padArea.getWidth() - ((columns - 1) * spacing)) / columns);
-        const int padHeight = juce::jmax (116, (padArea.getHeight() - ((rows - 1) * spacing)) / rows);
-
-        int x = padArea.getX();
-        int y = padArea.getY();
-        int column = 0;
-        for (auto* pad : drumPads)
-        {
-            pad->setBounds (x, y, padWidth, padHeight);
-            ++column;
-            if (column >= columns)
-            {
-                column = 0;
-                x = padArea.getX();
-                y += padHeight + spacing;
-            }
-            else
-            {
-                x += padWidth + spacing;
-            }
-        }
-        return;
-    }
-
-    auto area = getLocalBounds().reduced (22);
-    const auto uiScale = juce::jlimit (0.8f, 1.4f, juce::jmin (getWidth() / 1040.0f, getHeight() / 640.0f));
-    badgeLabel.setFont (juce::Font (12.0f * uiScale, juce::Font::bold));
-    titleLabel.setFont (juce::Font (28.0f * uiScale, juce::Font::bold));
-    subtitleLabel.setFont (juce::Font (13.0f * uiScale, juce::Font::plain));
-    for (auto* card : knobCards)
-        card->setScale (uiScale);
-    for (auto* card : choiceCards)
-        card->setScale (uiScale);
-    auto hero = area.removeFromTop (96);
-    badgeLabel.setBounds (hero.removeFromTop (18));
-    titleLabel.setBounds (hero.removeFromTop (36));
-    subtitleLabel.setBounds (hero.removeFromTop (36));
-    area.removeFromTop (8);
-
-    const int choiceHeight = choiceCards.isEmpty() ? 0 : 96;
-    if (! choiceCards.isEmpty())
-    {
-        auto choiceArea = area.removeFromTop (choiceHeight);
-        const int spacing = 14;
-        const int columns = juce::jmax (1, choiceCards.size());
-        const int cardWidth = (choiceArea.getWidth() - (spacing * (columns - 1))) / columns;
-        for (int index = 0; index < choiceCards.size(); ++index)
-        {
-            choiceCards[index]->setBounds (choiceArea.removeFromLeft (cardWidth));
-            if (index + 1 < choiceCards.size())
-                choiceArea.removeFromLeft (spacing);
-        }
-        area.removeFromTop (14);
-    }
-
-    const int spacing = 14;
-    const int columnCount = area.getWidth() > 900 ? 5 : (area.getWidth() > 720 ? 4 : (area.getWidth() > 560 ? 3 : 2));
-    const int rowCount = juce::jmax (1, (knobCards.size() + columnCount - 1) / columnCount);
-    const int cardWidth = (area.getWidth() - ((columnCount - 1) * spacing)) / columnCount;
-    const int computedCardHeight = rowCount > 0 ? (area.getHeight() - ((rowCount - 1) * spacing)) / rowCount : 220;
-    const int cardHeight = juce::jlimit (105, 220, computedCardHeight);
-    int x = area.getX();
-    int y = area.getY();
-    int column = 0;
-
-    for (auto* card : knobCards)
-    {
-        card->setBounds (x, y, cardWidth, cardHeight);
-        ++column;
-        if (column >= columnCount)
-        {
-            column = 0;
-            x = area.getX();
-            y += cardHeight + spacing;
-        }
-        else
-        {
-            x += cardWidth + spacing;
-        }
-    }
-}
+AdvancedVSTiAudioProcessorEditor::~AdvancedVSTiAudioProcessorEditor()=default;
+void AdvancedVSTiAudioProcessorEditor::resized(){surface->setBounds(getLocalBounds());}

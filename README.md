@@ -1,6 +1,118 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
-This folder adds a JUCE-based VST instrument scaffold with these implemented blocks:
+## Mutagen Studio 0.4.10
+
+The default build supplies 25 instruments to Mutagen. The workstation adds
+Clean Guitar and 14 inserts from its own `native/fx` directory. Use JUCE
+8.0.15 with CMake 3.22 or newer.
+
+```sh
+cmake -S . -B build-studio -DJUCE_DIR=/path/to/JUCE -DAIMS_BUILD_STANDALONE=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-studio --config Release --parallel 3
+```
+
+The [recorded voices](tools/Recitals.md) include multiple pianos, organ
+registrations, basses, guitars, strings and winds. **Match** loads a tone
+fingerprint from a solo import. **Response** adjusts articulation and
+dynamics. **Harmonics** changes the spectrum relative to the played pitch.
+The recordings and drum banks are checked in. No sample download is required.
+
+The [original catalog and FX](#classic-pack) remain available with
+`-DAIMS_CLASSIC_PACK=ON`. Use a separate build directory and keep the packs in
+separate scan paths. Some products share VST3 IDs but have different controls.
+Use the same pack when reopening an existing session.
+
+## Mutagen Studio 0.4.6
+
+Meters, pads and synth displays follow the display refresh clock up to 60 updates per second. The editor uses a timer when the host cannot supply display events. Pad flashes and meter decay keep their original duration.
+
+### Virus Synth programs and vocal controls
+
+The factory bank now has 77 programs. The first 20 keep their positions.
+The additional sounds include 15 leads, basses, hits and sweeps from the
+Firestarter session, 40 programs from Flying Into a Star and Dancing Galaxy,
+then Firestarter Voice and Firestarter Shout. The bank contains panel settings
+only. Song automation and external inserts remain part of each project.
+If you have imported MIDI programs, those keep their place before the new bank.
+
+On the **Vocal** page, turn on **Enabled** and raise **Mix** to hear the
+formant filter. **Vowels** moves between A, E, I, O and U. **Manual** gives
+each of the four formants a frequency and level. Try a short Syllable envelope
+on a bright saw, then adjust Motion and Accent to shape each attack. Breath,
+Grit, the notch and presence controls work in both modes. The stage is off
+in earlier projects.
+
+### Edit from the displays
+
+The amp and filter envelopes show a moving level while notes play. Drag the
+left dot for attack, the middle dot for decay and sustain, or the right dot
+for release. The mouse wheel changes the contour. Hold Shift to make smaller
+changes. Double-click a point to reset its controls.
+
+On **Effects**, drag the insert, echo and room points to adjust their knobs.
+In Virus Synth, switch to **EQ** to see the live output spectrum. Drag low,
+mid and high bands by frequency and gain, and scroll over a band to adjust Q.
+In Manual mode on **Vocal**, drag F1 through F4 to move the formants and
+scroll to adjust focus. The display uses the stereo output of the instrument.
+
+### Sustained notes in Virus Synth
+
+Enable **Full note** on the **Envelopes** page for pads and drones longer
+than the Note gate. Use Amp Sustain to set the held level. Note-off still
+starts the release. The switch defaults to off and leaves existing patches
+on their original timed gate.
+
+### Personal sounds for AI VEC1 Drum Pads
+
+Open **Browse** on a pad, filter by pack or type part of a name, then
+select a hit to audition and assign it. **Use kit sound** returns just that
+pad to the current kit. Pitch, level and envelope controls work with either
+source. See [Personal pad library](docs/PersonalPads.md) to build or move
+a private collection. Try the four original [Orbit kicks](examples/Orbit/Kicks)
+with the importer. Their [generator](scripts/generate_orbit_kicks.py) uses
+oscillators, a pitch sweep and a shaped amplitude envelope.
+
+## Mutagen Studio 0.4.4
+
+The built-in strings, violin, flute, saxophone and bass guitar now track
+concert pitch across registers. The bass guitar keeps its octave layer
+under the pluck as it fades. Holding an upper note no longer triggers
+the pick a second time. Short custom sample loops still repeat.
+
+When opening older sessions made with these generated sounds, check
+any manual transposition used to compensate for the old tuning. External
+SFZ instruments retain their own key maps and tuning.
+
+Pick **Linn Mix** at the top of the VEC kit menu to play the layered kick,
+gated backbeat and tuned toms straight from the pads. For separate channels,
+choose **LinnDrum / Studio** and step through the articulations. The direct
+hits leave space for your own EQ, compression and room. Each pad has its own
+tuning, level, attack, hold and release.
+
+VEC has eleven embedded kits with 541 articulations across notes 36 to 58.
+The first ten use original synthesis, including two LM-1 style kits, two
+LinnDrum style kits, the console mix, Midnight, Detroit, Sunset, Pulse and
+Soundstage. These need no hardware ROM or commercial samples. Live Room
+adds 112 recorded strikes. Use Auto for velocity and alternating takes,
+or lock a single take with the arrows. Local banks stay on your computer.
+
+In **AI Sampler**, switch **Session** from **Original** to a DI bass,
+synth brass or ensemble. The original Source bank remains available.
+[Session sound guide and credits](tools/Session.md)
+
+Both banks ship with the source. A clean build needs no Python or network
+access for these sounds. The plug-ins prepare shared sample data before
+playback and latch the sound on note-on. Existing kit indices stay in place.
+With a generic editor, enable **Linn Mix** on **LinnDrum / Studio** for the
+printed sound.
+
+## Instrument controls
+
+The pitched instruments add a performance page for glide and vibrato. Use
+the envelope graph to compare linear and log contours. Earlier sessions
+recall their saved contour. Controls vary by instrument.
+
+The shared JUCE engine provides the following building blocks.
 
 - Oscillator types: sine, saw, square, noise, sample (internal placeholder sample buffer).
 - Unison voice stacking + detune.
@@ -12,7 +124,11 @@ This folder adds a JUCE-based VST instrument scaffold with these implemented blo
 - Arpeggiator modes: up, down, up/down, random.
 - Rhythm gate and per-note oscillator length gate.
 
-The shared source now builds these VST3 products:
+## Classic pack
+
+The standalone installer and catalog release workflow use the original
+15 instruments and 13 effects in `Source/Classic`. The optional sample
+libraries below apply to this pack. Its instruments are
 
 - `Virus Synth`
 - `AI 909 Drum Machine`
@@ -30,7 +146,9 @@ The shared source now builds these VST3 products:
 - `AI Bass Guitar`
 - `AI Organ`
 
-The packaged lineup has been trimmed to the newer primary instruments rather than overlapping variants. `AI 909 Drum Machine` now carries the drum-machine slot, `AI Bass Synth` covers the mono synth-bass role, and `AI Strings` is the main string-family instrument. The sampler variant adds internal sample-bank playback with loop-window controls, so it behaves like a compact ROMpler/sampler without depending on external content. The acoustic suite now covers `AI Piano`, `AI Strings`, `AI Violin`, `AI Flute`, `AI Saxophone`, `AI Bass Guitar`, and `AI Organ`: piano uses the bundled Splendid Grand library, and the others can load open multisample libraries from `.cache/OpenInstrumentSamples` for real SFZ-based playback.
+AI Sampler offers internal playback and loop controls. AI Piano supports
+the Splendid Grand library. The other acoustic instruments can load SFZ
+libraries from `.cache/OpenInstrumentSamples`.
 
 ## Fetch acoustic sample libraries
 
@@ -75,9 +193,9 @@ The deployment workflow lives at `.github/workflows/deploy-pages.yml`.
 
 ## Automated GitHub build + download
 
-This repository includes a GitHub Actions workflow at `.github/workflows/build-vsti.yml` that compiles the bundled VST3 instruments on `windows-latest` and `macos-latest` and uploads downloadable ZIP artifacts.
+The GitHub Actions workflow at `.github/workflows/build-vsti.yml` compiles the Studio VST3 instruments on Windows and macOS and uploads downloadable ZIP artifacts.
 
-For durable public downloads, use `.github/workflows/release-vsti.yml`. That workflow:
+The catalog uses `.github/workflows/release-vsti.yml` for the Classic pack. It
 
 - builds Windows and macOS release outputs,
 - packages every instrument separately,
@@ -97,13 +215,13 @@ For durable public downloads, use `.github/workflows/release-vsti.yml`. That wor
 3. Wait for the release workflow to finish.
 4. The GitHub Pages catalog will then pick up the latest release automatically and enable the matching download buttons.
 
-## Build locally (Windows example)
+## Build the Classic pack locally (Windows example)
 
 1. Install JUCE and CMake.
 2. Configure:
 
 ```bash
-cmake -S . -B build -DJUCE_DIR=C:/dev/JUCE
+cmake -S . -B build -DJUCE_DIR=C:/dev/JUCE -DAIMS_CLASSIC_PACK=ON
 ```
 
 3. Build:
@@ -113,7 +231,7 @@ cmake --build build --config Release
 ```
 
 4. JUCE creates one `*.vst3` bundle per target in the build artifacts.
-5. If you are using this repo as the `plugins/AdvancedVSTi` submodule inside AI Music Studio, copy the desired `.vst3` bundles into `../vsti/` from the parent app repo to package them with the app.
+5. For the workstation use `scripts/build_bundled_vsti.py` from the parent repository. It selects the Studio processors explicitly.
 
 ## Build a Windows installer
 
@@ -128,7 +246,7 @@ That lets a Windows installer place every plugin in `C:\Program Files\Common Fil
 1. Build the Windows release artifacts:
 
 ```bash
-cmake -S . -B build -DJUCE_DIR=C:/dev/JUCE
+cmake -S . -B build -DJUCE_DIR=C:/dev/JUCE -DAIMS_CLASSIC_PACK=ON
 cmake --build build --config Release
 ```
 
@@ -155,7 +273,7 @@ The installer now lets the user choose either the default VST3 target folder (`C
 For the native FX suite, use the dedicated wrapper:
 
 ```bash
-python scripts/build_windows_fx_installer.py --build-dir build-installer-refresh
+python scripts/build_windows_fx_installer.py --build-dir build
 ```
 
 That script:
@@ -172,7 +290,7 @@ Use `--skip-package` if `dist/release-input/windows-fx/` is already staged, or `
 If you want to refresh the UI screenshots used by the GitHub Pages catalog, build the optional screenshot exporters and run the helper script:
 
 ```bash
-cmake -S . -B build-screens -DJUCE_DIR=/path/to/JUCE -DAIMS_BUILD_SCREENSHOT_EXPORTERS=ON
+cmake -S . -B build-screens -DJUCE_DIR=/path/to/JUCE -DAIMS_CLASSIC_PACK=ON -DAIMS_BUILD_SCREENSHOT_EXPORTERS=ON
 cmake --build build-screens --config Release
 python scripts/render_instrument_screenshots.py --build-dir build-screens
 ```
