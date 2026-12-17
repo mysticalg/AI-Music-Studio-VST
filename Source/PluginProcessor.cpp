@@ -3194,6 +3194,9 @@ void AdvancedVSTiAudioProcessor::prepareSampleBanks()
 
 void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
 {
+    // A bank is part of the preset. It can be built before the host declares
+    // offline mode, so keep its texture independent of the performance RNG.
+    juce::Random bankNoise (0x47534200LL + 256LL * AIMS_INSTRUMENT_FLAVOR + bankIndex);
     auto& loadedSample = generatedBanks[static_cast<size_t> (bankIndex)];
     const auto sampleRateF = static_cast<float> (currentSampleRate);
     if (sampleRateF <= 1000.0f)
@@ -3239,7 +3242,7 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
         for (int i = 0; i < numSamples; ++i)
         {
             const auto t = static_cast<float> (i) / sampleRateF;
-            const auto noise = random.nextFloat() * 2.0f - 1.0f;
+            const auto noise = bankNoise.nextFloat() * 2.0f - 1.0f;
             dst[i] = sampleFn (t, noise, phaseA, phaseB, phaseC, phaseD, phaseE, phaseF, stateA, stateB);
         }
 
@@ -3303,7 +3306,7 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
         for (int i = 0; i < numSamples; ++i)
         {
             const auto t = static_cast<float> (i) / sampleRateF;
-            const auto noise = random.nextFloat() * 2.0f - 1.0f;
+            const auto noise = bankNoise.nextFloat() * 2.0f - 1.0f;
             phaseA = std::fmod (phaseA + (261.6256f / sampleRateF), 1.0f);
             phaseB = std::fmod (phaseB + ((261.6256f * 2.004f) / sampleRateF), 1.0f);
             phaseC = std::fmod (phaseC + ((261.6256f * 3.011f) / sampleRateF), 1.0f);
@@ -3743,7 +3746,7 @@ void AdvancedVSTiAudioProcessor::buildGeneratedSampleBank (int bankIndex)
     for (int i = 0; i < numSamples; ++i)
     {
         const auto t = static_cast<float> (i) / sampleRateF;
-        const auto noise = random.nextFloat() * 2.0f - 1.0f;
+        const auto noise = bankNoise.nextFloat() * 2.0f - 1.0f;
         float sample = 0.0f;
 
         switch (bankIndex)
