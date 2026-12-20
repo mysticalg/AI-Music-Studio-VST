@@ -12,6 +12,16 @@ The **Chime Bars** fingerprint for AI Mallets combines a short bright
 inharmonic strike with a longer pitched ring. Adjust the first mode ratio
 and level on the Response page to match the bar material.
 
+**AI VEC1 Drum Pads** has a Drum synth page on pads 38 through 47. Select
+a pad, then open Drum synth. Blend mixes the original hit with a pitched
+body and filtered noise. Body Hz and Body set the pitch and balance.
+Noise Hz and Width control the centre and bandwidth of the noise. Ring ms
+and Noise ms set the two decay times to fall by 40 dB. The original Hold
+and Release controls still gate the whole pad. All ten blends default to
+zero in older sessions. The screenshot exporter accepts
+`output.png 0 --check-percussion` to verify the panels, decay at five
+sample rates, and old and new patch recall.
+
 The default build supplies 25 instruments to Mutagen. The workstation adds
 Clean Guitar and 14 inserts from its own `native/fx` directory. Use JUCE
 8.0.15 with CMake 3.22 or newer.

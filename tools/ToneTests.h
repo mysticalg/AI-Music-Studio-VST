@@ -15,6 +15,63 @@ inline int playableDials (juce::Component& parent)
     return count;
 }
 
+inline bool percussion (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& editor,
+                        const juce::File& output)
+{
+    using namespace mutagen::percussion;
+    auto name = [&p](int index)
+    {
+        const auto pad = p.getExternalPadState (index);
+        return pad.title + " " + pad.note;
+    };
+    if (p.externalPadCount() <= last || ! choosePage (editor, name (first))
+        || ! choosePage (editor, "Pad synth")) return false;
+    auto& state = p.apvts;
+    auto patch = state.copyState();
+    for (int pad = first; pad <= last; ++pad)
+    {
+        Values values {};
+        for (size_t i = 0; i < std::size (controls); ++i)
+        {
+            const juce::String key (id (pad, i));
+            auto* param = state.getParameter (key);
+            if (! param || (i == 0 && param->getValue() != 0.f)) return false;
+            values[i] = state.getRawParameterValue (key);
+            patch.removeChild (patch.getChildWithProperty ("id", key), nullptr);
+            param->setValueNotifyingHost (i == 0 ? .85f : .17f);
+        }
+        for (double rate : {22050., 44100., 48000., 96000., 192000.})
+        {
+            Voice voice;
+            voice.start (values, rate, 0., pad);
+            double attack = 0., tail = 0.;
+            for (int i = 0; i < int (rate * .45); ++i)
+            {
+                const auto sample = voice.process (0.f);
+                if (! std::isfinite (sample) || std::abs (sample) > 3.f) return false;
+                if (i < rate * .05) attack += sample * sample;
+                if (i > rate * .4) tail += sample * sample;
+            }
+            if (attack < .001 || tail > .002 * attack) return false;
+        }
+        if (! choosePage (editor, name (pad)) || playableDials (editor) < 7)
+            return false;
+    }
+    juce::MemoryBlock current, legacy;
+    p.getStateInformation (current);
+    juce::AudioProcessor::copyXmlToBinary (*patch.createXml(), legacy);
+    p.setStateInformation (legacy.getData(), int (legacy.getSize()));
+    for (int pad = first; pad <= last; ++pad)
+        if (state.getParameter (id (pad, 0).c_str())->getValue() != 0.f) return false;
+    p.setStateInformation (current.getData(), int (current.getSize()));
+    for (int pad = first; pad <= last; ++pad)
+        if (std::abs (state.getParameter (id (pad, 0).c_str())->getValue() - .85f) > .001f)
+            return false;
+    if (! choosePage (editor, name (first))) return false;
+    std::cout << "10 pads, five rates, legacy reset and host recall passed.\n";
+    return writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f), output);
+}
+
 inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& editor, const juce::File& output)
 {
     using namespace mutagen::tone;

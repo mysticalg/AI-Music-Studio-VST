@@ -1648,6 +1648,9 @@ AdvancedVSTiAudioProcessor::AdvancedVSTiAudioProcessor()
         concertSelector = apvts.getRawParameterValue ("VECCONCERT");
         for (size_t i = 0; i < kickControls.size(); ++i)
             kickControls[i] = apvts.getRawParameterValue (mutagen::kick::controls[i].id);
+        for (int pad=mutagen::percussion::first; pad<=mutagen::percussion::last; ++pad)
+            for (size_t i=0; i<percussionControls[pad].size(); ++i)
+                percussionControls[pad][i] = apvts.getRawParameterValue (mutagen::percussion::id (pad,i).c_str());
     }
     for (auto* param : getParameters())
         if (auto* identified = dynamic_cast<juce::AudioProcessorParameterWithID*> (param))
@@ -4029,7 +4032,10 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
             voice.kick.mix = 0.f;
             if (externalPadIndex == 0)
                 voice.kick.start (kickControls, currentSampleRate, controls[3]->load());
-            if (voice.externalSample || voice.kick.mix > 0.f)
+            voice.percussion.mix = 0.f;
+            if (mutagen::percussion::supported (externalPadIndex))
+                voice.percussion.start (percussionControls[index],currentSampleRate,controls[3]->load(),externalPadIndex);
+            if (voice.externalSample || voice.kick.mix > 0.f || voice.percussion.mix > 0.f)
             {
                 const double tune = controls[3]->load();
                 const double sampleRate = voice.externalSample ? voice.externalSample->sampleRate : currentSampleRate;
@@ -4989,13 +4995,17 @@ float AdvancedVSTiAudioProcessor::renderExternalPadVoiceSample (VoiceState& voic
     const auto& sampleData = voice.externalSample;
     const auto totalSamples = sampleData ? sampleData->audio.getNumSamples() : 0;
     const bool hasSample = voice.externalSamplePosition < static_cast<double> (totalSamples);
-    if (voice.externalPadIndex < 0 || (! hasSample && (voice.kick.mix <= 0.f || ! voice.kick.remaining)))
+    const auto synthesising = [&] {
+        return (voice.kick.mix > 0.f && voice.kick.remaining) ||
+               (voice.percussion.mix > 0.f && voice.percussion.remaining);
+    };
+    if (voice.externalPadIndex < 0 || (! hasSample && ! synthesising()))
     {
         voice.active = false;
         return 0.0f;
     }
     float output = 0.f;
-    if (hasSample && voice.kick.mix < 1.f)
+    if (hasSample && voice.kick.mix < 1.f && voice.percussion.mix < 1.f)
     {
         const auto indexA = juce::jlimit (0, totalSamples - 1, static_cast<int> (voice.externalSamplePosition));
         const auto indexB = juce::jmin (totalSamples - 1, indexA + 1);
@@ -5016,6 +5026,8 @@ float AdvancedVSTiAudioProcessor::renderExternalPadVoiceSample (VoiceState& voic
     }
     if (voice.kick.mix > 0.f)
         output = voice.kick.process (output);
+    if (voice.percussion.mix > 0.f)
+        output = voice.percussion.process (output);
     const auto padIndex = juce::jlimit (0, vecPadCount - 1, voice.externalPadIndex);
     const auto sustainTime = juce::jmax (0.0f, renderParams.externalPadSustainTimes[static_cast<size_t> (padIndex)]);
     const auto releaseTime = juce::jmax (0.0f, renderParams.externalPadReleaseTimes[static_cast<size_t> (padIndex)]);
@@ -5047,8 +5059,8 @@ float AdvancedVSTiAudioProcessor::renderExternalPadVoiceSample (VoiceState& voic
     }
     voice.externalSamplePosition += voice.padStep;
     voice.noteAge += 1.0f / static_cast<float> (currentSampleRate);
-    if ((voice.externalSamplePosition >= static_cast<double> (totalSamples) || voice.kick.mix >= 1.f)
-        && (voice.kick.mix <= 0.f || ! voice.kick.remaining))
+    if ((voice.externalSamplePosition >= static_cast<double> (totalSamples) || voice.kick.mix >= 1.f
+         || voice.percussion.mix >= 1.f) && ! synthesising())
         voice.active = false;
     if (releaseTime <= 0.0f)
     {
@@ -7147,6 +7159,16 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
                     node.setProperty ("value", control.initial, nullptr);
                     restoredState.addChild (node, -1, nullptr);
                 }
+            for (int pad=mutagen::percussion::first; pad<=mutagen::percussion::last; ++pad)
+                for (size_t i=0; i<std::size(mutagen::percussion::controls); ++i)
+                {
+                    const juce::String id (mutagen::percussion::id (pad,i));
+                    if (restoredState.getChildWithProperty ("id",id).isValid()) continue;
+                    juce::ValueTree node ("PARAM");
+                    node.setProperty ("id",id,nullptr);
+                    node.setProperty ("value",mutagen::percussion::controls[i].initial,nullptr);
+                    restoredState.addChild (node,-1,nullptr);
+                }
             // APVTS stores an integer choice. Preserve both the original local
             // switch and the positions of the four early machine models.
             const auto revision = static_cast<int> (restoredState.getProperty ("KIT_REVISION", 1));
@@ -8249,6 +8271,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
    #if AIMS_INSTRUMENT_FLAVOR == 20
     params.push_back (std::make_unique<juce::AudioParameterFloat> ("ACDEPTH", "Choir Depth", 0.f, 100.f, 0.f));
    #endif
+    if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+        for (int pad=mutagen::percussion::first; pad<=mutagen::percussion::last; ++pad)
+            for (size_t i=0; i<std::size(mutagen::percussion::controls); ++i)
+            {
+                const auto& c=mutagen::percussion::controls[i];
+                const auto title=juce::String(vecPadTitles[(size_t)pad]) + " " + c.suffix;
+                params.push_back (std::make_unique<juce::AudioParameterFloat> (
+                    juce::String(mutagen::percussion::id(pad,i)),title,c.minimum,c.maximum,c.initial));
+            }
     return { params.begin(), params.end() };
 }
 

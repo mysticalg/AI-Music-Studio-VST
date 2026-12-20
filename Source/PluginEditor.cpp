@@ -1553,11 +1553,16 @@ private:
     void showPadControls()
     {
         const bool kick = selectedPad == 0;
-        const bool synth = kick && kickPage.getToggleState();
-        kickPage.setVisible (kick);
-        kickPage.setButtonText (synth ? "Pad controls" : "Kick synth");
+        const bool available = kick || mutagen::percussion::supported (selectedPad);
+        const bool synth = available && kickPage.getToggleState();
+        kickPage.setVisible (available);
+        kickPage.setButtonText (synth ? "Pad controls" : kick ? "Kick synth" : "Drum synth");
+        kickPage.setTooltip (kick ? "Blend a descending sine with this pad. Hold and Release shape the tail."
+                                 : "Blend a pitched body and filtered noise with this pad. Ring and Noise set the two decay times.");
         padControls[selectedPad]->setVisible (!synth);
-        kickDials->setVisible (synth);
+        kickDials->setVisible (synth && kick);
+        for (int i=mutagen::percussion::first; i<=mutagen::percussion::last; ++i)
+            percussionDials[i]->setVisible (synth && selectedPad==i);
     }
 
     void buildPads()
@@ -1582,8 +1587,17 @@ private:
             for (const auto& control : mutagen::kick::controls)
                 kickDials->add (control.id,control.caption);
             addChildComponent (*kickDials);
+            for (int slot=mutagen::percussion::first; slot<=mutagen::percussion::last; ++slot)
+            {
+                auto& group=percussionDials[slot];
+                group=std::make_unique<Group> (p,lf,"Drum synth");
+                for (size_t i=0; i<std::size(mutagen::percussion::controls); ++i)
+                    group->add (juce::String(mutagen::percussion::id(slot,i)),
+                                mutagen::percussion::controls[i].caption);
+                addChildComponent (*group);
+            }
+            kickPage.setName ("Pad synth");
             addAndMakeVisible (kickPage);
-            kickPage.setTooltip ("Blend a descending sine with this pad. Hold and Release shape the tail.");
             kickPage.onClick = [this]
             {
                 kickPage.setToggleState (!kickPage.getToggleState(),dontSendNotification);
@@ -1900,6 +1914,7 @@ private:
             auto dials=tools.removeFromRight (roundToInt (getWidth()*.56f));
             for(auto* group:padControls)group->setBounds (dials);
             if (kickDials)kickDials->setBounds (dials);
+            for (auto& group:percussionDials)if (group)group->setBounds (dials);
             tools.removeFromRight (10);inspector=tools;
             kickPage.setBounds (tools.reduced (17,10).removeFromTop (28).removeFromRight (123));
             auto nav=tools.reduced (17,12).removeFromBottom (36);
@@ -1995,6 +2010,7 @@ private:
     Style lf;
     Key prev,next,listen,panic,lower,upper,hold,random,bypassAutomation,browse,kickPage;
     std::unique_ptr<Group> kickDials;
+    std::array<std::unique_ptr<Group>,mutagen::percussion::last+1> percussionDials;
     std::unique_ptr<PadLibrary> library;
     std::unique_ptr<State::ButtonAttachment> automationAttachment;
     ComboBox preset;

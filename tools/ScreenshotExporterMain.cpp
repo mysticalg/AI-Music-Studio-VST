@@ -97,6 +97,8 @@ int main (int argc, char* argv[])
     editor->resized();
     if (argc >= 4 && juce::String::fromUTF8 (argv[3]) == "--check-displays")
         return checks::exercise (processor, *editor, outputFile) ? 0 : 7;
+    if (argc >= 4 && juce::String::fromUTF8 (argv[3]) == "--check-percussion")
+        return checks::percussion (processor, *editor, outputFile) ? 0 : 9;
     if (argc >= 4 && juce::String::fromUTF8 (argv[3]) == "--check-tones")
         return checks::tones (processor, *editor, outputFile) ? 0 : 8;
     if (argc >= 4 && ! choosePage (*editor, juce::String::fromUTF8 (argv[3])))

@@ -5,6 +5,7 @@
 #include "ToneMatch.h"
 #include "HarmonicEQ.h"
 #include "KickModel.h"
+#include "PercussionModel.h"
 #if defined(MUTAGEN_RECORDED_VOICES)
 #include "Recital.h"
 #endif
@@ -295,6 +296,7 @@ private:
         double padStep = 1.0;
         int padFilter = -1;
         mutagen::kick::Voice kick;
+        mutagen::percussion::Voice percussion;
         float padAttackRate = 0.0f, padAttackPhase = 1.0f;
         float externalSampleGain = 1.0f;
         float externalSampleTuneSemitones = 0.0f;
@@ -663,6 +665,7 @@ private:
     int fadeSamples = 192;
     std::array<std::array<std::atomic<float>*, 7>, vecPadCount> padControls {};
     mutagen::kick::Values kickControls {};
+    std::array<mutagen::percussion::Values,mutagen::percussion::last+1> percussionControls {};
     std::array<float, vecPadCount> padPosition {}, padCentre {};
     std::atomic<float>* kitSelector = nullptr;
     std::atomic<float>* mixSelector = nullptr;
