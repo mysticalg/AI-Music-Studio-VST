@@ -136,6 +136,17 @@ inline void setFingerprint (juce::AudioProcessorValueTreeState& state, const Pro
     };
     // Reset the performance selected by a recorded fingerprint when
     // returning to a synthetic one, including Reset Match controls.
+   #if AIMS_INSTRUMENT_FLAVOR == 12
+    const auto desk = tone ? tone->adagioVoice : 0.f;
+    if (desk > 0.f || state.getParameter ("ADBLEND")->getValue() > 0.f)
+        selectVoice ("RECVOICE", desk);
+    selectVoice ("ADBLEND", desk > 0.f ? 1.f : 0.f);
+    if (desk > 0.f)
+    {
+        selectVoice ("RECMIX", 1.f);
+        values[0] = 0.f;
+    }
+   #endif
     selectVoice (selector, selection);
     if (selection > 0.f)
     {

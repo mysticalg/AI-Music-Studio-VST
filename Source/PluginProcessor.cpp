@@ -3953,6 +3953,19 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
    #if defined(MUTAGEN_RECORDED_VOICES)
     voice.recording.start (performer, renderParams.recording, midiNote, velocity,
                            renderParams.recordedMix, currentSampleRate);
+   #if AIMS_ADAGIO
+    float joined = 0.f;
+    for (const auto& neighbour : voices)
+        if (&neighbour != &voice && neighbour.active && neighbour.noteAge > .065f &&
+            std::abs (neighbour.midiNote - midiNote) <= 7)
+        {
+            if (neighbour.keyDown) joined = 1.f;
+            else if (neighbour.desk.offAge >= 0.f)
+                joined = juce::jmax (joined, 1.f - neighbour.desk.offAge / .095f);
+        }
+    voice.desk.start (performer, renderParams.adagio, renderParams.recording, midiNote, velocity,
+                      joined, currentSampleRate);
+   #endif
    #endif
    #if AIMS_MODELLED_INSTRUMENT
     voice.acoustic.start (midiNote);
@@ -4398,6 +4411,9 @@ void AdvancedVSTiAudioProcessor::handleMidiMessage (const juce::MidiMessage& msg
             if (voice.active && voice.midiNote == note)
             {
                 voice.keyDown = false;
+               #if AIMS_ADAGIO
+                voice.desk.offAge = 0.f;
+               #endif
                 voice.ampEnv.noteOff();
                 voice.filterEnv.noteOff();
             }
@@ -5430,7 +5446,11 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         voice.phase = std::fmod (voice.phase + (baseHz / static_cast<float> (currentSampleRate)), 1.0f);
         s = renderInstrumentMultisampleVoice (voice, multisampleMidiNote);
        #if defined(MUTAGEN_RECORDED_VOICES)
-        if (voice.recording.enabled && ! voice.active)
+        if ((voice.recording.enabled
+            #if AIMS_ADAGIO
+              || params.adagio[0] > 0.f
+            #endif
+            ) && ! voice.active)
         {
             voice.active = true;
             s = 0.f;
@@ -5944,7 +5964,11 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
    #endif
     if constexpr (! isDrumFlavor())
     {
+       #if AIMS_ADAGIO
+        s = voice.desk.play (s, params.adagio, matching, voice.matchVoice, voice.noteAge, baseHz, voice.velocity);
+       #else
         s = voice.matchVoice.apply (matching, s, baseHz, voice.velocity);
+       #endif
         s = voice.harmonicEQ.apply (harmonics, s, baseHz);
     }
     sampleModSums.filterEnvPeak = juce::jmax (sampleModSums.filterEnvPeak, filtEnv);
@@ -5977,6 +6001,9 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     const auto clickGuard = (useInstrumentMultisample || (isAcousticFlavor() && params.oscType == OscType::sample))
                                 ? juce::jlimit (0.0f, 1.0f, voice.noteAge / 0.008f)
                                 : 1.0f;
+   #if AIMS_ADAGIO
+    voice.desk.side *= ampEnv * juce::jlimit (0.0f, 2.0f, 1.0f + voiceMod.ampLevel) * gatePass * rhythmGate * velocityGain * clickGuard;
+   #endif
     return s * ampEnv * juce::jlimit (0.0f, 2.0f, 1.0f + voiceMod.ampLevel) * gatePass * rhythmGate * velocityGain * clickGuard;
 }
 
@@ -5990,6 +6017,11 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
     // existing projects cannot be remapped to the wrong section.
     const int bow = paramIndex (apvts, "SECBOW");
     if (bow > 0) renderParams.recording = 4 + bow;
+    for (size_t i = 0; i < renderParams.adagio.size(); ++i)
+    {
+        const auto& dial = mutagen::adagio::controls[i];
+        renderParams.adagio[i] = paramValue (apvts, dial.id) * (i == 1 ? .001f : .01f);
+    }
    #endif
     renderParams.recordedMix = .01f * paramValue (apvts, "RECMIX");
    #endif
@@ -6443,6 +6475,12 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         rightFilter.setType (tptType (mode1));
         rightFilterCascade.setType (tptType (mode1));
     }
+   #if AIMS_ADAGIO
+    rightFilter.setType (tptType (mode1));
+    rightFilterCascade.setType (tptType (mode1));
+    rightFilter2.setType (tptType (mode2));
+    rightFilter2Cascade.setType (tptType (mode2));
+   #endif
     leftFilter2.setType (tptType (mode2));
     leftFilter2Cascade.setType (tptType (mode2));
 
@@ -6531,7 +6569,13 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             auto& voice = voices[(size_t) voiceIndex];
             if (!voice.active) continue;
             if constexpr (buildFlavor() == InstrumentFlavor::advanced) youngest = juce::jmin (youngest, voice.noteAge);
+           #if AIMS_ADAGIO
+            voice.desk.side = 0.f;
+           #endif
             auto value = renderVoiceSample (voice, sampleModSums);
+           #if AIMS_ADAGIO
+            padSide += voice.desk.side * (voice.stopFade > 0 ? float (voice.stopFade) / fadeSamples : 1.f);
+           #endif
             if (voice.stopFade > 0)
             {
                 value *= (float) voice.stopFade / fadeSamples;
@@ -6611,6 +6655,35 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             return juce::jmap (filterCascadeBlendForSlope (slopeIndex), stage1, stage2);
         };
 
+       #if AIMS_ADAGIO
+        // Apply both filters and their balance to the side component.
+        // The default state keeps the original mono processing intact.
+        if (renderParams.adagio[0] > 0.f || padSide != 0.f)
+        {
+            auto filterSide = [&](auto& first, auto& cascade, int slope, int mode, float q, float hz)
+            {
+                if (first.getResonance() != q) first.setResonance (q);
+                if (first.getCutoffFrequency() != hz) first.setCutoffFrequency (hz);
+                if (slope > 0)
+                {
+                    if (cascade.getResonance() != q) cascade.setResonance (q);
+                    if (cascade.getCutoffFrequency() != hz) cascade.setCutoffFrequency (hz);
+                }
+                return processSlope (first, cascade, padSide, slope, mode, q);
+            };
+            const auto first = (bypassFilter || ! renderParams.filter1Enabled) ? padSide :
+                filterSide (rightFilter, rightFilterCascade, renderParams.filterSlope, mode1, dynamicResonance, cutoff);
+            const auto second = renderParams.filter2Enabled ?
+                filterSide (rightFilter2, rightFilter2Cascade, renderParams.filter2Slope, mode2, dynamicResonance2, cutoff2) : padSide;
+            const auto balance = juce::jlimit (0.f, 1.f, renderParams.filterBalance +
+                sampleModSums.filterBalance / float (activeVoicesThisSample));
+            auto wet = renderParams.filter2Enabled ? (renderParams.filter1Enabled ?
+                juce::jmap (balance, first, second) : second) : first;
+            if constexpr (! supportsOffFilterChoice())
+                wet += (padSide - wet) * juce::jmax (0.f, bypassBlend);
+            padSide = wet;
+        }
+       #endif
         const auto filteredL = (bypassFilter || ! renderParams.filter1Enabled) ? sum
             : processSlope (leftFilter, leftFilterCascade, sum, renderParams.filterSlope, mode1, dynamicResonance);
         const auto filteredR = filteredL;
@@ -6674,6 +6747,10 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             mixedL -= padSide;
             mixedR += padSide;
         }
+       #if AIMS_ADAGIO
+        mixedL -= padSide;
+        mixedR += padSide;
+       #endif
         if constexpr (buildFlavor() == InstrumentFlavor::advanced)
             mixedL = mixedR = tract.process (mixedL, renderParams.vx, youngest, static_cast<float> (currentSampleRate));
 
@@ -7118,6 +7195,16 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
             }
        #endif
        #if AIMS_INSTRUMENT_FLAVOR == 12
+       #if AIMS_ADAGIO
+        for (const auto& spec : mutagen::adagio::controls)
+            if (! restoredState.getChildWithProperty ("id", spec.id).isValid())
+            {
+                juce::ValueTree param ("PARAM");
+                param.setProperty ("id", spec.id, nullptr);
+                param.setProperty ("value", spec.initial, nullptr);
+                restoredState.addChild (param, -1, nullptr);
+            }
+       #endif
         if (! restoredState.getChildWithProperty ("id", "SECBOW").isValid())
         {
             juce::ValueTree bow ("PARAM");
@@ -8323,6 +8410,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
    #elif AIMS_INSTRUMENT_FLAVOR == 12 && defined(MUTAGEN_RECORDED_VOICES)
     params.push_back (std::make_unique<juce::AudioParameterChoice> ("SECBOW", "Section Bowing",
         juce::StringArray { "As played", "Spiccato", "Tremolo" }, 0));
+    for (const auto& spec : mutagen::adagio::controls)
+        params.push_back (std::make_unique<juce::AudioParameterFloat> (spec.id, spec.name, 0.f,
+                                                                       spec.maximum, spec.initial));
    #endif
    #if AIMS_STRIKE_FM
     for (const auto& spec : mutagen::strike::controls)

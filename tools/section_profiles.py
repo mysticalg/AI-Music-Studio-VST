@@ -24,7 +24,7 @@ def samples(instrument):
         offset += 16
         if not 1 <= patch <= voices or not 1 <= velocity <= 127 or not 0 < key <= 127 or not root > 0:
             raise ValueError(f"Invalid sample mapping in {instrument}")
-        if instrument == "Choir" or patch > 4:
+        if instrument == "Choir" or patch != 4:
             audio, sr = sf.read(io.BytesIO(data[offset:offset+n]))
             if (sr != rate or not 0 <= loop < len(audio) or bool(loop) == bool(shot)
                     or not np.isfinite(audio).all() or not .001 < np.max(np.abs(audio)) <= 1.):
@@ -69,20 +69,25 @@ def profiles():
         table = {}
         for patch, name, hz, short, y in samples(instrument):
             table.setdefault((patch, name), []).append(response(y, hz, short))
-        for (patch, name), examples in table.items():
+        # Keep all earlier profiles in their existing order.
+        for (patch, name), examples in sorted(table.items(), key=lambda p: instrument == "Strings" and p[0][0] <= 3):
             features = np.median(examples, axis=0)
             levels = ",".join(str(int(round(v*100))) for v in features[:15])
             attack, hold, tail = features[-3:]
             preset = "Mixed Choir" if instrument == "Choir" else "Chamber Ensemble"
             title = {"Ah short": "Short Ah", "Ah sustain": "Sustained Ah",
                      "Section spiccato": "Spiccato Section", "Section tremolo": "Tremolo Section"}.get(name, name)
+            legato = instrument == "Strings" and patch <= 3
+            profile = ("Adagio " + ("Violins", "Violas", "Cellos")[patch-1]) if legato else "Recorded " + title
             rows += [
-                f'        add("Recorded {title}","AI {instrument}","{preset}",',
+                f'        add("{profile}","AI {instrument}","{preset}",',
                 f'            {{{levels}}},{attack:.1f}f,{hold:.3f}f,{int(tail)},',
                 '            .04f,.07f,.04f,.03f,0.f,.23f,.4f);',
                 f'        v.back().recordings={len(examples)};',
             ]
-            if instrument == "Choir":
+            if legato:
+                rows.append(f'        v.back().adagioVoice={patch}.f/4.f;')
+            elif instrument == "Choir":
                 rows.append(f'        v.back().recordedVoice={patch}.f/3.f;')
             else:
                 rows.append(f'        v.back().bowing={patch-4}.f/2.f;')

@@ -24,3 +24,18 @@
             .04f,.07f,.04f,.03f,0.f,.23f,.4f);
         v.back().recordings=21;
         v.back().bowing=2.f/2.f;
+        add("Adagio Violins","AI Strings","Chamber Ensemble",
+            {0,80,72,45,41,35,23,14,13,11,6,4,3,2,1},280.0f,0.888f,210,
+            .04f,.07f,.04f,.03f,0.f,.23f,.4f);
+        v.back().recordings=20;
+        v.back().adagioVoice=1.f/4.f;
+        add("Adagio Violas","AI Strings","Chamber Ensemble",
+            {0,94,79,45,32,21,12,11,11,7,5,5,4,1,1},205.0f,0.827f,210,
+            .04f,.07f,.04f,.03f,0.f,.23f,.4f);
+        v.back().recordings=24;
+        v.back().adagioVoice=2.f/4.f;
+        add("Adagio Cellos","AI Strings","Chamber Ensemble",
+            {0,100,51,34,30,21,15,12,8,7,6,6,4,2,1},145.0f,0.793f,210,
+            .04f,.07f,.04f,.03f,0.f,.23f,.4f);
+        v.back().recordings=26;
+        v.back().adagioVoice=3.f/4.f;

@@ -20,6 +20,12 @@
 #if AIMS_INSTRUMENT_FLAVOR == 7
 #include "SessionTones.h"
 #endif
+#if AIMS_INSTRUMENT_FLAVOR == 12 && defined(MUTAGEN_RECORDED_VOICES)
+#define AIMS_ADAGIO 1
+#include "Adagio.h"
+#else
+#define AIMS_ADAGIO 0
+#endif
 #define AIMS_STRIKE_FM (AIMS_INSTRUMENT_FLAVOR == 19 || AIMS_INSTRUMENT_FLAVOR == 23)
 #if AIMS_STRIKE_FM
 #include "StrikeFM.h"
@@ -262,6 +268,9 @@ private:
         mutagen::harmonic::Voice harmonicEQ;
        #if defined(MUTAGEN_RECORDED_VOICES)
         mutagen::recital::Voice recording;
+       #if AIMS_ADAGIO
+        mutagen::adagio::Voice desk;
+       #endif
        #endif
        #if AIMS_MODELLED_INSTRUMENT
         mutagen::acoustic::Voice acoustic;
@@ -484,6 +493,9 @@ private:
        #if defined(MUTAGEN_RECORDED_VOICES)
         int recording = 0;
         float recordedMix = 1;
+       #if AIMS_ADAGIO
+        mutagen::adagio::Settings adagio {};
+       #endif
        #endif
        #if AIMS_MODELLED_INSTRUMENT
         float excite = 0, shape = 0, motion = 0;
@@ -573,7 +585,13 @@ private:
         float highEqQ = 0.8f;
     };
 
+   #if AIMS_ADAGIO
+    // The extra players carry their own partials. Reserve the whole pool
+    // at construction, outside both the audio callback and the host stack.
+    std::vector<VoiceState> voices = std::vector<VoiceState> (maxVoices);
+   #else
     std::array<VoiceState, maxVoices> voices;
+   #endif
    #if AIMS_INSTRUMENT_FLAVOR == 7
     const SessionTones::Bank& sessionBank = SessionTones::Bank::shared();
     std::atomic<float>* sessionVoice = nullptr;

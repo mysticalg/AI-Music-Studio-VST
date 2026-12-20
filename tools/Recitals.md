@@ -11,7 +11,18 @@ A project can keep its instrument preset, add a different recorded source, shape
 
 On Strings, **Bowing** selects a short spiccato or a sustained tremolo. **As played** restores the previous voice selection. On Choir, the short and sustained Ah voices use single performances. Choral Ah layers four recordings of one singer, with independent pitch and time adjustments. All three use the same vowel. Try blending the model with the recordings for other colours.
 
-Match and Harmonics start neutral. The five recorded performance fingerprints select their matching articulation on Strings or Choir and start at full recorded mix. Switching back to a modelled fingerprint or resetting Match clears this articulation. The host can automate these edits. Clean Guitar has its own editor and performance model in the host repository. It uses the guitar bank and the harmonic filters there. The pad instruments use per-pad and drum controls.
+Match and Harmonics start neutral. The eight recorded performance fingerprints select their matching articulation on Strings or Choir and start at full recorded mix. Switching back to a modelled fingerprint or resetting Match clears this articulation. The host can automate these edits. Clean Guitar has its own editor and performance model in the host repository. It uses the guitar bank and the harmonic filters there. The pad instruments use per-pad and drum controls.
+
+## Adagio on Strings
+
+On **Match**, load **Adagio Violins**, **Adagio Violas** or **Adagio Cellos**. Each selects the corresponding recorded section and turns up **Blend** on the **Adagio** page. Three sample voices follow the key and velocity, reading different nearby zones at the played pitch. With the recorded voice set to Off the section follows the keyboard register. Set Adagio Blend to zero for the original path.
+
+- **Rise ms** sets the time it takes to draw the bow. **Legato** shortens the attack when a nearby note is held or has just been released. **Swell** shapes the pressure during the stroke. The amplitude envelope still controls note release.
+- **Spread** varies the tuning and start times of neighbouring players. **Width** places them across the stereo field. **Vibrato** controls the changing pitch within each stroke.
+- **Warmth** softens high harmonics. **Bow air** adds the high frequencies from the recordings.
+- With **Match Blend** raised, the Match partials drive a group of six players alongside the main voice. Raise **Spectrum** to shape the recorded bow with those same partials. The centre and sides follow the tone separately. At zero Match Blend you hear the recorded section without the matched partials.
+
+The ten controls support host automation. Older projects load with Adagio Blend at zero.
 
 ## FM layer on Electric Piano and Mallets
 
