@@ -1,6 +1,29 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
-## Mutagen Studio 0.4.14
+## Mutagen Studio 0.4.15
+
+**AI Lead Synth** has a **Texture** page. Start with Saw Lead. Raise
+Blend for a second oscillator made of filtered noise. Use Focus to
+narrow the bands and Shift to move them together. Key track at zero
+keeps the band centres fixed. At full level they follow the played
+note. The sixteen level controls cover 100 Hz to 18.1 kHz. Use Width
+for the noise, Phase for the stereo angle of the Match partials and
+Expression and Pan for the complete voice. Check the corresponding
+automation lanes before adjusting a control in a reconstructed project.
+
+**AI VEC1 Drum Pads** has a **Resonance** page on all 23 pads. Assign
+a pad to Bank A, B or C and raise Blend. Each bank has twelve modes.
+Select a mode to edit its frequency, level and decay. Gain, Rise and
+Damp affect the whole bank. Pads sharing a bank can have different
+tunings. Changing a bank affects new hits. A sounding cymbal keeps
+its original settings. Choose Off for the original pad.
+
+**AI Strings** and **AI Violin** have a **Friction** control on Adagio
+and Solo bow. It brings out the irregular part of a recorded bow
+stroke. Keep the level low on smooth notes. It starts at zero, so
+earlier projects retain their sound.
+
+## Recorded instruments
 
 **AI Strings** now includes 70 sustained stereo section recordings from
 VSCO 2 Community Edition. Choose an Adagio fingerprint, then use **Concert

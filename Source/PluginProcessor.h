@@ -6,6 +6,7 @@
 #include "HarmonicEQ.h"
 #include "KickModel.h"
 #include "PercussionModel.h"
+#include "DrumModes.h"
 #if defined(MUTAGEN_RECORDED_VOICES)
 #include "Recital.h"
 #endif
@@ -17,6 +18,10 @@
 #define AIMS_INSTRUMENT_FLAVOR 0
 #endif
 
+#define AIMS_LEAD_TEXTURE (AIMS_INSTRUMENT_FLAVOR == 4)
+#if AIMS_LEAD_TEXTURE
+#include "LeadTexture.h"
+#endif
 #if AIMS_INSTRUMENT_FLAVOR == 7
 #include "SessionTones.h"
 #endif
@@ -150,6 +155,9 @@ public:
 
 private:
     mutagen::tone::Bank matching;
+   #if AIMS_LEAD_TEXTURE
+    mutagen::texture::Bank texture;
+   #endif
     mutagen::harmonic::Bank harmonics;
    #if defined(MUTAGEN_RECORDED_VOICES)
     const mutagen::recital::Bank& performer = mutagen::recital::Bank::shared();
@@ -272,6 +280,9 @@ private:
     struct VoiceState
     {
         mutagen::tone::Voice matchVoice;
+       #if AIMS_LEAD_TEXTURE
+        mutagen::texture::Voice textureVoice;
+       #endif
         mutagen::harmonic::Voice harmonicEQ;
        #if defined(MUTAGEN_RECORDED_VOICES)
         mutagen::recital::Voice recording;
@@ -320,6 +331,9 @@ private:
         int padFilter = -1;
         mutagen::kick::Voice kick;
         mutagen::percussion::Voice percussion;
+       #if AIMS_INSTRUMENT_FLAVOR == 10
+        mutagen::modes::Voice resonator;
+       #endif
         float padAttackRate = 0.0f, padAttackPhase = 1.0f;
         float externalSampleGain = 1.0f;
         float externalSampleTuneSemitones = 0.0f;
@@ -592,7 +606,7 @@ private:
         float highEqQ = 0.8f;
     };
 
-   #if AIMS_ADAGIO
+   #if AIMS_ADAGIO || AIMS_INSTRUMENT_FLAVOR == 10
     // The extra players carry their own partials. Reserve the whole pool
     // at construction, outside both the audio callback and the host stack.
     std::vector<VoiceState> voices = std::vector<VoiceState> (maxVoices);
@@ -701,6 +715,9 @@ private:
     std::array<std::array<std::atomic<float>*, 7>, vecPadCount> padControls {};
     mutagen::kick::Values kickControls {};
     std::array<mutagen::percussion::Values,mutagen::percussion::last+1> percussionControls {};
+   #if AIMS_INSTRUMENT_FLAVOR == 10
+    mutagen::modes::State resonatorControls;
+   #endif
     std::array<float, vecPadCount> padPosition {}, padCentre {};
     std::atomic<float>* kitSelector = nullptr;
     std::atomic<float>* mixSelector = nullptr;

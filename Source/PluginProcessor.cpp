@@ -1651,6 +1651,14 @@ AdvancedVSTiAudioProcessor::AdvancedVSTiAudioProcessor()
         for (int pad=mutagen::percussion::first; pad<=mutagen::percussion::last; ++pad)
             for (size_t i=0; i<percussionControls[pad].size(); ++i)
                 percussionControls[pad][i] = apvts.getRawParameterValue (mutagen::percussion::id (pad,i).c_str());
+       #if AIMS_INSTRUMENT_FLAVOR == 10
+        static_assert (vecPadCount == mutagen::modes::pads);
+        for (int pad=0;pad<vecPadCount;++pad)
+            resonatorControls.slots[pad]=apvts.getRawParameterValue (mutagen::modes::assignment(pad).c_str());
+        for (int b=0;b<mutagen::modes::banks;++b)
+            for (int i=0;i<mutagen::modes::size;++i)
+                resonatorControls.values[b][i]=apvts.getRawParameterValue (mutagen::modes::id(b,i).c_str());
+       #endif
     }
     for (auto* param : getParameters())
         if (auto* identified = dynamic_cast<juce::AudioProcessorParameterWithID*> (param))
@@ -1957,6 +1965,9 @@ void AdvancedVSTiAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     if constexpr (! isDrumFlavor())
     {
         matching.prepare (apvts, currentSampleRate);
+       #if AIMS_LEAD_TEXTURE
+        texture.prepare (apvts, currentSampleRate);
+       #endif
         harmonics.prepare (apvts, currentSampleRate);
     }
     (void) virusArpPatterns();
@@ -3948,6 +3959,9 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
     if constexpr (! isDrumFlavor())
     {
         voice.matchVoice.start (midiNote);
+       #if AIMS_LEAD_TEXTURE
+        voice.textureVoice.start (midiNote, texture);
+       #endif
         voice.harmonicEQ.start();
     }
    #if defined(MUTAGEN_RECORDED_VOICES)
@@ -4051,7 +4065,12 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
             voice.percussion.mix = 0.f;
             if (mutagen::percussion::supported (externalPadIndex))
                 voice.percussion.start (percussionControls[index],currentSampleRate,controls[3]->load(),externalPadIndex);
-            if (voice.externalSample || voice.kick.mix > 0.f || voice.percussion.mix > 0.f)
+            bool synthesising = voice.kick.mix > 0.f || voice.percussion.mix > 0.f;
+           #if AIMS_INSTRUMENT_FLAVOR == 10
+            voice.resonator.start (resonatorControls, externalPadIndex, currentSampleRate, controls[3]->load());
+            synthesising |= voice.resonator.mix > 0.f;
+           #endif
+            if (voice.externalSample || synthesising)
             {
                 const double tune = controls[3]->load();
                 const double sampleRate = voice.externalSample ? voice.externalSample->sampleRate : currentSampleRate;
@@ -5015,6 +5034,9 @@ float AdvancedVSTiAudioProcessor::renderExternalPadVoiceSample (VoiceState& voic
     const auto totalSamples = sampleData ? sampleData->audio.getNumSamples() : 0;
     const bool hasSample = voice.externalSamplePosition < static_cast<double> (totalSamples);
     const auto synthesising = [&] {
+       #if AIMS_INSTRUMENT_FLAVOR == 10
+        if (voice.resonator.mix > 0.f && voice.resonator.remaining) return true;
+       #endif
         return (voice.kick.mix > 0.f && voice.kick.remaining) ||
                (voice.percussion.mix > 0.f && voice.percussion.remaining);
     };
@@ -5047,6 +5069,10 @@ float AdvancedVSTiAudioProcessor::renderExternalPadVoiceSample (VoiceState& voic
         output = voice.kick.process (output);
     if (voice.percussion.mix > 0.f)
         output = voice.percussion.process (output);
+   #if AIMS_INSTRUMENT_FLAVOR == 10
+    if (voice.resonator.mix > 0.f)
+        output = voice.resonator.process (output);
+   #endif
     const auto padIndex = juce::jlimit (0, vecPadCount - 1, voice.externalPadIndex);
     const auto sustainTime = juce::jmax (0.0f, renderParams.externalPadSustainTimes[static_cast<size_t> (padIndex)]);
     const auto releaseTime = juce::jmax (0.0f, renderParams.externalPadReleaseTimes[static_cast<size_t> (padIndex)]);
@@ -5448,7 +5474,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
        #if defined(MUTAGEN_RECORDED_VOICES)
         if ((voice.recording.enabled
             #if AIMS_ADAGIO
-              || params.adagio[0] > 0.f
+              || params.adagio[0] > 0.f || params.adagio[12] > 0.f
             #endif
             ) && ! voice.active)
         {
@@ -5970,6 +5996,9 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
         s = voice.matchVoice.apply (matching, s, baseHz, voice.velocity);
        #endif
         s = voice.harmonicEQ.apply (harmonics, s, baseHz);
+       #if AIMS_LEAD_TEXTURE
+        s = voice.textureVoice.render (texture, voice.matchVoice, s, baseHz);
+       #endif
     }
     sampleModSums.filterEnvPeak = juce::jmax (sampleModSums.filterEnvPeak, filtEnv);
     sampleModSums.ampEnvPeak = juce::jmax (sampleModSums.ampEnvPeak, ampEnv);
@@ -6001,6 +6030,9 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     const auto clickGuard = (useInstrumentMultisample || (isAcousticFlavor() && params.oscType == OscType::sample))
                                 ? juce::jlimit (0.0f, 1.0f, voice.noteAge / 0.008f)
                                 : 1.0f;
+   #if AIMS_LEAD_TEXTURE
+    voice.textureVoice.side *= ampEnv * juce::jlimit (0.0f, 2.0f, 1.0f + voiceMod.ampLevel) * gatePass * rhythmGate * velocityGain * clickGuard;
+   #endif
    #if AIMS_ADAGIO
     voice.desk.side *= ampEnv * juce::jlimit (0.0f, 2.0f, 1.0f + voiceMod.ampLevel) * gatePass * rhythmGate * velocityGain * clickGuard;
    #endif
@@ -6409,6 +6441,9 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         if ((epoch & 1u) == 0)
         {
             matching.read();
+           #if AIMS_LEAD_TEXTURE
+            texture.read();
+           #endif
             harmonics.read();
         }
     if ((epoch & 1u) == 0 && paramsDirty.exchange (false))
@@ -6477,7 +6512,7 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         rightFilter.setType (tptType (mode1));
         rightFilterCascade.setType (tptType (mode1));
     }
-   #if AIMS_ADAGIO
+   #if AIMS_ADAGIO || AIMS_LEAD_TEXTURE
     rightFilter.setType (tptType (mode1));
     rightFilterCascade.setType (tptType (mode1));
     rightFilter2.setType (tptType (mode2));
@@ -6571,10 +6606,16 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             auto& voice = voices[(size_t) voiceIndex];
             if (!voice.active) continue;
             if constexpr (buildFlavor() == InstrumentFlavor::advanced) youngest = juce::jmin (youngest, voice.noteAge);
+           #if AIMS_LEAD_TEXTURE
+            voice.textureVoice.side = 0.f;
+           #endif
            #if AIMS_ADAGIO
             voice.desk.side = 0.f;
            #endif
             auto value = renderVoiceSample (voice, sampleModSums);
+           #if AIMS_LEAD_TEXTURE
+            padSide += voice.textureVoice.side * (voice.stopFade > 0 ? float (voice.stopFade) / fadeSamples : 1.f);
+           #endif
            #if AIMS_ADAGIO
             padSide += voice.desk.side * (voice.stopFade > 0 ? float (voice.stopFade) / fadeSamples : 1.f);
            #endif
@@ -6657,10 +6698,15 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             return juce::jmap (filterCascadeBlendForSlope (slopeIndex), stage1, stage2);
         };
 
-       #if AIMS_ADAGIO
+       #if AIMS_ADAGIO || AIMS_LEAD_TEXTURE
         // Apply both filters and their balance to the side component.
         // The default state keeps the original mono processing intact.
-        if (renderParams.adagio[0] > 0.f || padSide != 0.f)
+       #if AIMS_LEAD_TEXTURE
+        const bool stereo = texture.amount > 0.f || texture.phase != 0.f;
+       #else
+        const bool stereo = renderParams.adagio[0] > 0.f;
+       #endif
+        if (stereo || padSide != 0.f)
         {
             auto filterSide = [&](auto& first, auto& cascade, int slope, int mode, float q, float hz)
             {
@@ -6749,7 +6795,7 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             mixedL -= padSide;
             mixedR += padSide;
         }
-       #if AIMS_ADAGIO
+       #if AIMS_ADAGIO || AIMS_LEAD_TEXTURE
         mixedL -= padSide;
         mixedR += padSide;
        #endif
@@ -6764,6 +6810,9 @@ void AdvancedVSTiAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         const auto panRightGain = juce::jlimit (0.0f, 1.0f, panorama >= 0.0f ? 1.0f : 1.0f + panorama);
         mixedL *= panLeftGain;
         mixedR *= panRightGain;
+       #if AIMS_LEAD_TEXTURE
+        texture.balance (mixedL, mixedR);
+       #endif
 
         buffer.setSample (0, sample, mixedL);
         buffer.setSample (1, sample, mixedR);
@@ -7186,6 +7235,16 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
     if (xmlState != nullptr && xmlState->hasTagName (apvts.state.getType()))
     {
         auto restoredState = juce::ValueTree::fromXml (*xmlState);
+       #if AIMS_LEAD_TEXTURE
+        for (const auto& spec : mutagen::texture::controls)
+            if (! restoredState.getChildWithProperty ("id", spec.id).isValid())
+            {
+                juce::ValueTree param ("PARAM");
+                param.setProperty ("id", spec.id, nullptr);
+                param.setProperty ("value", spec.initial, nullptr);
+                restoredState.addChild (param, -1, nullptr);
+            }
+       #endif
        #if AIMS_STRIKE_FM
         for (const auto& spec : mutagen::strike::controls)
             if (! restoredState.getChildWithProperty ("id", spec.id).isValid())
@@ -7293,6 +7352,20 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
                     juce::ValueTree node ("PARAM");
                     node.setProperty ("id",id,nullptr);
                     node.setProperty ("value",mutagen::percussion::controls[i].initial,nullptr);
+                    restoredState.addChild (node,-1,nullptr);
+                }
+            // A legacy kit has no modal layer. Restore every coefficient
+            // as well as disconnecting its pads when opening older states.
+            for (int pad=0;pad<vecPadCount;++pad)
+                restoreZero (juce::String(mutagen::modes::assignment(pad)));
+            for (int bank=0;bank<mutagen::modes::banks;++bank)
+                for (int i=0;i<mutagen::modes::size;++i)
+                {
+                    const juce::String id (mutagen::modes::id(bank,i));
+                    if (restoredState.getChildWithProperty ("id",id).isValid()) continue;
+                    juce::ValueTree node ("PARAM");
+                    node.setProperty ("id",id,nullptr);
+                    node.setProperty ("value",mutagen::modes::control(bank,i).initial,nullptr);
                     restoredState.addChild (node,-1,nullptr);
                 }
             // APVTS stores an integer choice. Preserve both the original local
@@ -8432,6 +8505,25 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
                 params.push_back (std::make_unique<juce::AudioParameterFloat> (
                     juce::String(mutagen::percussion::id(pad,i)),title,c.minimum,c.maximum,c.initial));
             }
+    if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
+    {
+        for (int pad=0;pad<vecPadCount;++pad)
+            params.push_back (std::make_unique<juce::AudioParameterChoice> (
+                juce::String(mutagen::modes::assignment(pad)),juce::String(vecPadTitles[(size_t)pad])+" Ring",
+                juce::StringArray {"Off","A","B","C"},0));
+        for (int bank=0;bank<mutagen::modes::banks;++bank)
+            for (int i=0;i<mutagen::modes::size;++i)
+            {
+                const auto c=mutagen::modes::control(bank,i);
+                params.push_back (std::make_unique<juce::AudioParameterFloat> (
+                    juce::String(mutagen::modes::id(bank,i)),juce::String(c.name),c.minimum,c.maximum,c.initial));
+            }
+    }
+   #if AIMS_LEAD_TEXTURE
+    for (const auto& spec : mutagen::texture::controls)
+        params.push_back (std::make_unique<juce::AudioParameterFloat> (spec.id, spec.name, 0.f,
+                                                                       100.f, spec.initial));
+   #endif
     return { params.begin(), params.end() };
 }
 

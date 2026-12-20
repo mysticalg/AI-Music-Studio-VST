@@ -471,7 +471,11 @@ struct Control : Component
             sliderAttachment = std::make_unique<State::SliderAttachment> (p.apvts, id, *dial);
             dial->setDoubleClickReturnValue (true, parameter->convertFrom0to1 (parameter->getDefaultValue()));
             // Drag in perceptually useful increments without changing host automation.
-            if (id.startsWith ("CUTOFF")) dial->setSkewFactorFromMidPoint (1500.0);
+            if (id.startsWith ("MODE_") && dial->getMaximum() == 16000)
+                dial->setSkewFactorFromMidPoint (800.0);
+            else if (id.startsWith ("MODE_") && dial->getMaximum() == 5000)
+                dial->setSkewFactorFromMidPoint (600.0);
+            else if (id.startsWith ("CUTOFF")) dial->setSkewFactorFromMidPoint (1500.0);
             else if (id == "PORTAMENTO" || id == "VIBDELAY" || id == "VIBFADE")
                 dial->setSkewFactorFromMidPoint (.16);
             else if (id == "VIBDEPTH" || id == "WHEELDEPTH")
@@ -879,7 +883,8 @@ public:
           panic ("Stop", lf.accent, Key::stop), lower ("Octave down", lf.accent, Key::back),
           upper ("Octave up", lf.accent, Key::next), hold ("Hold",lf.accent,Key::bypass),
           random ("Random",lf.accent), bypassAutomation ("Bypass automation",lf.accent,Key::bypass),
-          browse ("Browse", lf.accent), kickPage ("Kick synth", lf.accent), tips (this, 550)
+          browse ("Browse", lf.accent), kickPage ("Kick synth", lf.accent),
+          ringPage ("Resonance", lf.accent), tips (this, 550)
     {
         if (name.isEmpty()) name = p.getName();
         setLookAndFeel (&lf);
@@ -1146,6 +1151,37 @@ private:
         row (response, "Match dynamics and response", 16, mutagen::tone::modeStart);
         row (response, "Additional resonances  /  ratios follow the note frequency",
              mutagen::tone::modeStart, mutagen::tone::numControls);
+       #if AIMS_LEAD_TEXTURE
+        auto& texture = page ("Texture");
+        texture.row (1);
+        auto& noise = texture.group ("Noise oscillator, Match phase and expression");
+        texture.row (1);
+        auto& bank = texture.group ("Noise bands in Hz");
+        for (size_t i=0; i<std::size (mutagen::texture::controls); ++i)
+        {
+            const auto& spec = mutagen::texture::controls[i];
+            (i < mutagen::texture::start ? noise : bank).add (spec.id, spec.label);
+        }
+        bank.action = std::make_unique<TextButton>();
+        bank.addAndMakeVisible (*bank.action);
+        auto show = [&bank] (bool upper)
+        {
+            bank.name = upper ? "High bands in Hz" : "Low bands in Hz";
+            bank.action->setButtonText (upper ? "Show low bands" : "Show high bands");
+            bank.action->setName (bank.action->getButtonText());
+            bank.total = 8.f;
+            for (int i=0; i<bank.controls.size(); ++i)
+            {
+                const bool active = (i>=8) == upper;
+                bank.controls[i]->setVisible (active);
+                bank.weights[size_t(i)] = active ? 1.f : 0.f;
+            }
+            bank.resized();
+            bank.repaint();
+        };
+        bank.action->onClick = [show, upper=false]() mutable { show (upper = !upper); };
+        show (false);
+       #endif
         auto& eq = page ("Harmonics");
         for (size_t start : { 0u, 8u })
         {
@@ -1281,6 +1317,7 @@ private:
                 const auto& spec = mutagen::adagio::controls[index];
                 row.add (spec.id, spec.caption);
             }
+            if (! first) row.add ("ADGRAIN", "Friction");
         }
        #endif
        #if AIMS_STRIKE_FM
@@ -1582,16 +1619,55 @@ private:
         pads[i]->pulse();
         p.previewDrumPad (36+i);
     }
+    void refreshRing()
+    {
+        // The send is per pad. A shared bank has one set of controls
+        // even when two pads trigger it with different tuning.
+        if (!ringPage.getToggleState() || !vec) return;
+        const int bank = ringBank.getSelectedItemIndex()-1;
+        const int mode = jmax(0, ringMode.getSelectedItemIndex());
+        const auto bounds = padControls[selectedPad]->getBounds();
+        auto group = std::make_unique<Group> (p, lf, "Resonance");
+        if (bank >= 0)
+        {
+            auto append = [&](int i)
+            {
+                const auto c = mutagen::modes::control(bank,i);
+                group->add (String(mutagen::modes::id(bank,i)),c.caption);
+            };
+            for (int i=0; i<mutagen::modes::knobs; ++i) append(i);
+            for (int i=0; i<3; ++i) append(mutagen::modes::knobs + 3*mode + i);
+        }
+        group->setBounds(bounds);
+        ringDials = std::move(group);
+        addAndMakeVisible(*ringDials);
+        ringDials->toBack();
+        ringHint.setVisible(bank<0);
+        ringMode.setEnabled(bank>=0);
+    }
     void showPadControls()
     {
         const bool kick = selectedPad == 0;
         const bool available = kick || mutagen::percussion::supported (selectedPad);
-        const bool synth = available && kickPage.getToggleState();
+        const bool resonance = ringPage.getToggleState();
+        const bool synth = available && kickPage.getToggleState() && !resonance;
+        ringPage.setButtonText (resonance ? "Back" : "Resonance");
+        ringDials.reset();
+        ringHint.setVisible (false);
+        ringAttachment.reset();
+        ringMode.setVisible (resonance);
+        ringBank.setVisible (resonance);
+        if (resonance)
+        {
+            ringAttachment = std::make_unique<State::ComboBoxAttachment> (
+                p.apvts, String(mutagen::modes::assignment(selectedPad)), ringBank);
+            refreshRing();
+        }
         kickPage.setVisible (available);
         kickPage.setButtonText (synth ? "Pad controls" : kick ? "Kick synth" : "Drum synth");
         kickPage.setTooltip (kick ? "Blend a descending sine with this pad. Hold and Release shape the tail."
                                  : "Blend a pitched body and filtered noise with this pad. Ring and Noise set the two decay times.");
-        padControls[selectedPad]->setVisible (!synth);
+        padControls[selectedPad]->setVisible (!synth && !resonance);
         kickDials->setVisible (synth && kick);
         for (int i=mutagen::percussion::first; i<=mutagen::percussion::last; ++i)
             percussionDials[i]->setVisible (synth && selectedPad==i);
@@ -1628,11 +1704,38 @@ private:
                                 mutagen::percussion::controls[i].caption);
                 addChildComponent (*group);
             }
+            ringPage.setName ("Resonance");
+            ringPage.setTooltip ("Assign this pad to a bank of twelve tunable, decaying resonances.");
+            addAndMakeVisible (ringPage);
+            ringPage.onClick = [this]
+            {
+                ringPage.setToggleState (!ringPage.getToggleState(), dontSendNotification);
+                showPadControls();
+            };
+            ringBank.setName("Resonance bank");
+            ringBank.setTooltip ("Pads assigned to the same letter share resonances. Choose Off to bypass.");
+            ringBank.addItemList (StringArray{"Off", "Bank A", "Bank B", "Bank C"}, 1);
+            ringBank.setScrollWheelEnabled(false);
+            ringBank.onChange = [this]{ refreshRing(); };
+            addChildComponent(ringBank);
+            ringMode.setName("Resonance number");
+            ringMode.setTooltip ("Edit one frequency, level and decay. Blend, gain, rise and damping affect all twelve.");
+            for (int i=1; i<=mutagen::modes::count; ++i)
+                ringMode.addItem("Mode "+String(i), i);
+            ringMode.setSelectedId(1,dontSendNotification);
+            ringMode.onChange = [this]{ refreshRing(); };
+            addChildComponent(ringMode);
+            ringHint.setText("Choose a bank for this pad, then raise Blend to hear its modes.", dontSendNotification);
+            ringHint.setColour(Label::textColourId,ink);
+            ringHint.setJustificationType(Justification::centred);
+            addChildComponent(ringHint);
             kickPage.setName ("Pad synth");
             addAndMakeVisible (kickPage);
             kickPage.onClick = [this]
             {
-                kickPage.setToggleState (!kickPage.getToggleState(),dontSendNotification);
+                const bool start = ringPage.getToggleState() || !kickPage.getToggleState();
+                ringPage.setToggleState(false, dontSendNotification);
+                kickPage.setToggleState (start,dontSendNotification);
                 showPadControls();
             };
             kickPage.setToggleState (p.apvts.getParameter ("KICKMIX")->getValue() > 0,dontSendNotification);
@@ -1946,6 +2049,14 @@ private:
             auto dials=tools.removeFromRight (roundToInt (getWidth()*.56f));
             for(auto* group:padControls)group->setBounds (dials);
             if (kickDials)kickDials->setBounds (dials);
+            if (ringDials)ringDials->setBounds (dials);
+            auto modeTools=dials.reduced(12,4).removeFromTop(24);
+            ringPage.setBounds(modeTools.removeFromRight(108));
+            modeTools.removeFromRight(8);
+            ringMode.setBounds(modeTools.removeFromRight(101));
+            modeTools.removeFromRight(8);
+            ringBank.setBounds(modeTools.removeFromRight(99));
+            ringHint.setBounds(dials.reduced(18,8).withTrimmedTop(28));
             for (auto& group:percussionDials)if (group)group->setBounds (dials);
             tools.removeFromRight (10);inspector=tools;
             kickPage.setBounds (tools.reduced (17,10).removeFromTop (28).removeFromRight (123));
@@ -2005,7 +2116,7 @@ private:
             nav.removeFromRight (148);
             drawCaption (g,nav,p.getExternalPadState (selectedPad).personalSlot > 0 ? sampleBank
                                 : (prev.isEnabled() || next.isEnabled() ? "Change sample" : "Single sample"),15,muted);
-            drawCaption (g,r.removeFromTop(26).withTrimmedRight(selectedPad==0?128:0),pads[selectedPad]->title+"     "+pads[selectedPad]->note,16,lf.accent,Justification::centredLeft,true);
+            drawCaption (g,r.removeFromTop(26).withTrimmedRight(kickPage.isVisible()?128:0),pads[selectedPad]->title+"     "+pads[selectedPad]->note,16,lf.accent,Justification::centredLeft,true);
             drawCaption (g,r.translated(0,-4),sampleName,19,ink,Justification::centredLeft,true);
         }
         if(keyboard)drawCaption (g,footer.withWidth(79).withHeight(34),"Octave "+String(octave-2),14,muted,Justification::centred,true);
@@ -2041,7 +2152,11 @@ private:
     String name,sampleBank,sampleName,displayedKit;
     Style lf;
     Key prev,next,listen,panic,lower,upper,hold,random,bypassAutomation,browse,kickPage;
-    std::unique_ptr<Group> kickDials;
+    Key ringPage;
+    ComboBox ringBank,ringMode;
+    Label ringHint;
+    std::unique_ptr<State::ComboBoxAttachment> ringAttachment;
+    std::unique_ptr<Group> ringDials,kickDials;
     std::array<std::unique_ptr<Group>,mutagen::percussion::last+1> percussionDials;
     std::unique_ptr<PadLibrary> library;
     std::unique_ptr<State::ButtonAttachment> automationAttachment;

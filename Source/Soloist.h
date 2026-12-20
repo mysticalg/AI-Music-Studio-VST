@@ -21,7 +21,8 @@ inline constexpr Dial controls[] {
     { "ADFOLLOW", "Bow Spectrum", "Spectrum", 100, 0 },
     { "ADAIR", "Bow Air", "Bow air", 100, 0 },
     { "ADPRESSURE", "Bow Pressure", "Pressure", 100, 50 },
-    { "ADTAIL", "Bow Release", "Bow release", 100, 85 }
+    { "ADTAIL", "Bow Release", "Bow release", 100, 85 },
+    { "ADGRAIN", "Bow Friction", "Friction", 100, 0 }
 };
 using Settings = std::array<float,std::size(controls)>;
 
@@ -29,6 +30,7 @@ struct Voice
 {
     concert::Cursor player;
     concert::Spectrum spectrum;
+    concert::Friction friction;
     concert::Stereo low{},airLow{};
     float side=0,offAge=-1,blend=0,join=0,phase=0;
     float gain=0,attack=0,motion=1,follow=0,width=0,tail=0,pressure=0;
@@ -45,6 +47,7 @@ struct Voice
         const auto* layer=2.f*strike>zone.loud->velocity+zone.soft->velocity ? zone.loud:zone.soft;
         // Connected notes enter after the hair has already caught the string.
         player.start(layer,rate,.133f*connected*p[2],1.f);
+        friction.start(player,p[12],rate);
         blend=p[0];
         join=connected;
         follow=p[4];
@@ -63,7 +66,11 @@ struct Voice
     {
         side=0;
         if(offAge>=0)offAge+=bank.samplePeriod;
-        if(!player.src || (p[0]==0 && blend<=0.f))return main.apply(bank,normal,hz,touch);
+        const float r=std::clamp(offAge*20.f,0.f,1.f);
+        const float grainRelease=offAge<0.f ? -1.f : p[11]*r*r*(3.f-2.f*r);
+        const auto noise=friction.play(hz,grainRelease,p[12],p[5],std::min(1.f,age/std::max(.002f,p[1])));
+        side=noise.side;
+        if(!player.src || (p[0]==0 && blend<=0.f))return main.apply(bank,normal,hz,touch)+noise.mid;
         blend+=std::clamp(p[0]-blend,-smooth*.22f,smooth*.22f);
         if(step==0)
         {
@@ -87,7 +94,6 @@ struct Voice
                 spectrum.next(player.next(hz*motion,-1.f,follow),work,hz,bank,0.f,false);
             spectrum.primed=true;
         }
-        const float r=std::clamp(offAge*20.f,0.f,1.f);
         const float release=offAge<0.f ? -1.f : tail*r*r*(3.f-2.f*r);
         auto source=player.next(hz*motion,release,follow);
         // Keep the attack, then change the resonances of the actual bow.
@@ -98,9 +104,9 @@ struct Voice
         const float tilt=.88f*p[7]-.82f*(pressure-.5f);
         const float scale=blend*attack*(.9f+.2f*pressure);
         const auto tone=(sample*(1.f-tilt)+low*tilt+sample*p[9]+airLow*(-p[9]))*scale;
-        side=tone.side*width*1.4f;
+        side+=tone.side*width*1.4f;
         const float dry=blend<1.f ? main.apply(bank,normal,hz,touch) : 0.f;
-        return tone.mid+dry*(1.f-blend);
+        return tone.mid+dry*(1.f-blend)+noise.mid;
     }
 };
 } // namespace mutagen::adagio

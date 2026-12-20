@@ -208,6 +208,23 @@ struct Cursor
         factor=Bank::rate/(sr*src->frequency);
         weight=gain;
     }
+    // Sample the motion between the partials at the original tape rate.
+    // Five taps spaced one performed period apart have response sin^4(pi*f/f0).
+    // Unlike a fixed-width bin mask this still separates a low cello at 192 kHz.
+    // Each tap passes through the same antialias filter as the principal sound.
+    template<bool friction>
+    Stereo read(double at,double delta) const noexcept
+    {
+        const auto value=src->read(at,delta);
+        if constexpr(!friction)return value;
+        const auto period=Bank::rate*src->correction(at)/src->frequency;
+        const auto margin=std::min(at,double(src->length())-at)/period-2.;
+        if(margin<=0.)return {};
+        const auto nearPair=src->read(at-period,delta)+src->read(at+period,delta);
+        const auto farPair=src->read(at-2.*period,delta)+src->read(at+2.*period,delta);
+        return (value*.375f-nearPair*.25f+farPair*.0625f)*float(std::min(1.,margin));
+    }
+    template<bool friction=false>
     Stereo next(float hz,float release,float follow=0.f) noexcept
     {
         if(!src || weight==0.f)return {};
@@ -215,12 +232,12 @@ struct Cursor
         // Interpolate across the measured trajectory without phase resets.
         const float ratio=follow>0.f ? 1.f+follow*(src->correction(position)-1.f) : 1.f;
         const double delta=std::clamp(factor*hz*ratio,.04,12.);
-        auto out=src->read(position,delta);
+        auto out=read<friction>(position,delta);
         const double cross=position-(src->end-Bank::overlap);
         if(cross>0.)
         {
             const float f=float(cross/Bank::overlap);
-            out=out*std::sqrt(1.f-f)+src->read(src->start+cross,delta)*std::sqrt(f);
+            out=out*std::sqrt(1.f-f)+read<friction>(src->start+cross,delta)*std::sqrt(f);
         }
         position+=delta;
         if(position>=src->end)position-=src->end-src->start-Bank::overlap;
@@ -228,11 +245,53 @@ struct Cursor
         // even when turned down so automating the dial never restarts it.
         if(release>=0.f)
         {
-            const auto decay=tail<double(src->length())?src->read(tail,delta):Stereo{};
+            const auto decay=tail<double(src->length())?read<friction>(tail,delta):Stereo{};
             tail+=delta;
             out=out*std::sqrt(1.f-release)+decay*std::sqrt(release);
         }
         return out*weight;
+    }
+};
+
+// Use just one player. The width control preserves both microphone phases.
+// This parallel path is silent by default and never moves the original cursor.
+struct Friction
+{
+    Cursor player;
+    Stereo below{}, low{};
+    float gain=0, power=0, level=0, attack=0, cutoff=0;
+    float speed=0, envelope=0, step=0;
+    void start(const Cursor& source, float amount, double rate) noexcept
+    {
+        player=source;
+        player.weight=1.f;
+        level=amount;
+        speed=1.f-std::exp(-47.f/float(rate));
+        envelope=1.f-std::exp(-94.f/float(rate));
+        step=72.f/float(rate);
+    }
+    Stereo play(float hz,float release,float amount,float width,float ramp) noexcept
+    {
+        if(!player.src || (amount==0.f && level<=0.f))return {};
+        level+=std::clamp(amount-level,-step,step);
+        const auto v=player.next<true>(hz,release,1.f);
+        // Remove microphone rumble independently of the key. Ease the filter
+        // across pitch changes, never the pitch of the main instrument.
+        const auto target=std::min(.86f,std::max(170.f,hz)*step*.094f);
+        cutoff+=envelope*(target-cutoff);
+        below=below+(v-below)*cutoff;
+        const auto high=v-below;
+        low=low+(high-low)*cutoff;
+        const auto noise=high-low;
+        if(release<0.f)
+        {
+            power+=envelope*(noise.mid*noise.mid+noise.side*noise.side-power);
+            const float desired=std::min(28.f,.076f/std::sqrt(1.e-8f+power));
+            gain+=speed*(desired-gain);
+        }
+        attack+=step*4.f*(ramp-attack);
+        const float scale=level*gain*attack;
+        return {noise.mid*scale,noise.side*scale*width*1.4f};
     }
 };
 

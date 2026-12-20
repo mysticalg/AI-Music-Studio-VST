@@ -21,7 +21,8 @@ inline constexpr Dial controls[] {
     { "ADFOLLOW", "Bow Spectrum", "Spectrum", 100, 0 },
     { "ADAIR", "Bow Air", "Bow air", 100, 0 },
     { "ADSTAGE", "Concert Mics", "Concert mics", 100, 0 },
-    { "ADTAIL", "Bow Release", "Bow release", 100, 85 }
+    { "ADTAIL", "Bow Release", "Bow release", 100, 85 },
+    { "ADGRAIN", "Bow Friction", "Friction", 100, 0 }
 };
 using Settings = std::array<float,std::size(controls)>;
 
@@ -89,6 +90,7 @@ struct Voice
     BowFilter colour,stereoColour;
     concert::Voice hall;
     concert::Spectrum spectrum;
+    concert::Friction friction;
     float microphone=0,tail=0,stereoWidth=0;
     float fibre=0,airLow=0,air=0;
     std::array<recital::Voice,3> desks;
@@ -117,6 +119,8 @@ struct Voice
         phase=std::fmod(key*.618034f,1.f)*tone::tau;
         const int section=patch>=1 && patch<=3 ? patch : key<53 ? 3 : key<63 ? 2 : 1;
         hall.start(stage,section,key,touch,connected*p[2],sampleRate);
+        const auto& first=hall.centre;
+        friction.start(first.soft.weight>=first.loud.weight?first.soft:first.loud,p[12],sampleRate);
         hall.spread=p[4];
         microphone=stage.ready?p[10]:0.f;
         tail=p[11];
@@ -173,7 +177,11 @@ struct Voice
     {
         side=0;
         if(offAge>=0)offAge+=bank.samplePeriod;
-        if(p[0]==0 && blend<=0)return main.apply(bank,normal,hz,touch);
+        const float r=std::clamp(offAge*16.f,0.f,1.f);
+        const float release=offAge<0.f ? -1.f : p[11]*r*r*(3.f-2.f*r);
+        const auto noise=friction.play(hz,release,p[12],p[5],std::min(1.f,age/std::max(.003f,p[1])));
+        side=noise.side;
+        if(p[0]==0 && blend<=0)return main.apply(bank,normal,hz,touch)+noise.mid;
         blend+=std::clamp(p[0]-blend,-taper*.2f,taper*.2f);
         if(step==0)
         {
@@ -273,8 +281,8 @@ struct Voice
         const float tilt=p[7]*.9f;
         stereoWidth+=taper*.20f*(p[5]-stereoWidth);
         const float width=p[5]+mic*(stereoWidth-p[5]);
-        side=blend*attack*1.24f*width*(outer+tilt*(sideLow-outer));
-        return (1.f+blend*(attack-1.f))*(mid+blend*tilt*(midLow-mid));
+        side+=blend*attack*1.24f*width*(outer+tilt*(sideLow-outer));
+        return (1.f+blend*(attack-1.f))*(mid+blend*tilt*(midLow-mid))+noise.mid;
     }
 };
 } // namespace mutagen::adagio

@@ -57,16 +57,71 @@ inline bool percussion (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEdito
         if (! choosePage (editor, name (pad)) || playableDials (editor) < 7)
             return false;
     }
+    namespace ring=mutagen::modes;
+    ring::State params;
+    for(int pad=0;pad<ring::pads;++pad)
+    {
+        const juce::String key(ring::assignment(pad));
+        auto* parameter=state.getParameter(key);
+        if(!parameter || parameter->getValue()!=0.f)return false;
+        params.slots[pad]=state.getRawParameterValue(key);
+        patch.removeChild(patch.getChildWithProperty("id",key),nullptr);
+        parameter->setValueNotifyingHost(float(1+pad%3)/3.f);
+    }
+    for(int b=0;b<ring::banks;++b)
+        for(int i=0;i<ring::size;++i)
+        {
+            const juce::String key(ring::id(b,i));
+            auto* parameter=state.getParameter(key);
+            if(!parameter || (i==0 && parameter->getValue()!=0.f))return false;
+            params.values[b][i]=state.getRawParameterValue(key);
+            patch.removeChild(patch.getChildWithProperty("id",key),nullptr);
+            if(i==0)parameter->setValueNotifyingHost(.75f);
+        }
+    for(int pad : {0,2,8,13,22})
+    {
+        for(double rate : {22050.,44100.,48000.,96000.,192000.})
+        {
+            ring::Voice v;
+            v.start(params,pad,rate,3.);
+            if(v.mix!=.75f || v.active<1)return false;
+            ring::Voice other=v;
+            double early=0,late=0;
+            auto* mix=state.getParameter(ring::id(pad%3,0).c_str());
+            mix->setValueNotifyingHost(0.f);
+            ring::Voice off;
+            off.start(params,pad,rate,0);
+            if(off.process(.39f)!=.39f)return false;
+            for(int i=0;i<int(2*rate);++i)
+            {
+                const float a=v.process(0.f);
+                if(!std::isfinite(a) || std::abs(a)>1.5f || a!=other.process(0.f))return false;
+                if(i<.1*rate)early+=a*a;
+                if(i>1.9*rate)late+=a*a;
+            }
+            if(early<.01 || late>.004*early)return false;
+            mix->setValueNotifyingHost(.75f);
+        }
+    }
+    if(!choosePage(editor,name(8)) || !choosePage(editor,"Resonance") || playableDials(editor)<7)return false;
+    if(!writePng(editor.createComponentSnapshot(editor.getLocalBounds(),true,1.f),
+        output.getSiblingFile(output.getFileNameWithoutExtension()+"-ring.png")))return false;
+    if(!choosePage(editor,"Resonance"))return false;
     juce::MemoryBlock current, legacy;
     p.getStateInformation (current);
     juce::AudioProcessor::copyXmlToBinary (*patch.createXml(), legacy);
     p.setStateInformation (legacy.getData(), int (legacy.getSize()));
     for (int pad = first; pad <= last; ++pad)
         if (state.getParameter (id (pad, 0).c_str())->getValue() != 0.f) return false;
+    for(int i=0;i<ring::pads;++i)if(params.slots[i]->load()!=0.f)return false;
+    for(auto& bank:params.values)if(bank[0]->load()!=0.f)return false;
     p.setStateInformation (current.getData(), int (current.getSize()));
     for (int pad = first; pad <= last; ++pad)
         if (std::abs (state.getParameter (id (pad, 0).c_str())->getValue() - .85f) > .001f)
             return false;
+    for(int i=0;i<ring::pads;++i)if(params.slots[i]->load()!=float(1+i%3))return false;
+    for(auto& bank:params.values)if(bank[0]->load()!=75.f)return false;
+    std::cout << "23 pad sends and three banks of twelve resonances passed. ";
     if (! choosePage (editor, name (first))) return false;
     std::cout << "10 pads, five rates, legacy reset and host recall passed.\n";
     return writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f), output);
@@ -75,6 +130,15 @@ inline bool percussion (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEdito
 inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& editor, const juce::File& output)
 {
     using namespace mutagen::tone;
+   #if AIMS_LEAD_TEXTURE
+    if (! choosePage (editor, "Texture") || playableDials (editor) != 16 ||
+        ! writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.f),
+                    output.getSiblingFile (output.getFileNameWithoutExtension() + "-texture.png")) ||
+        ! choosePage (editor, "Show high bands") || playableDials (editor) != 16 ||
+        ! writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.f),
+                    output.getSiblingFile (output.getFileNameWithoutExtension() + "-texture-high.png")) ||
+        ! choosePage (editor, "Show low bands") || playableDials (editor) != 16) return false;
+   #endif
     if (!choosePage (editor, "Harmonics") || playableDials (editor) != 16 ||
         !writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f),
                    output.getSiblingFile (output.getFileNameWithoutExtension() + "-harmonics.png"))) return false;
@@ -234,7 +298,8 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
     auto patch = state.copyState();
    #if AIMS_ADAGIO
     {
-        if (! choosePage (editor, AIMS_INSTRUMENT_FLAVOR == 13 ? "Solo bow" : "Adagio") || playableDials (editor) != 12) return false;
+        if (! choosePage (editor, AIMS_INSTRUMENT_FLAVOR == 13 ? "Solo bow" : "Adagio") ||
+            playableDials (editor) != int (std::size (mutagen::adagio::controls))) return false;
         if (! writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f),
                         output.getSiblingFile (output.getFileNameWithoutExtension() + "-adagio.png"))) return false;
         if (! choosePage (editor, "Match")) return false;
@@ -299,6 +364,31 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
                             return false;
                     }
                 }
+            }
+            // Friction must work on its own at every sample rate. Sine
+            // cancellation is independent of the FFT bin spacing.
+            for(int key : {36, 62, 74})
+            {
+                const auto& zone=stage.sections.back().zones[size_t(key)];
+                const float hz=440.f*std::exp2((key-69.f)/12.f);
+                mutagen::concert::Cursor player;
+                player.start(zone.soft,sr,.17f,1.f);
+                mutagen::concert::Friction noise;
+                noise.start(player,0.f,sr);
+                double rms=0.,sidePower=0.;
+                for(int i=0;i<int(.24*sr);++i)
+                {
+                    const float t=float(i/sr);
+                    const auto frame=noise.play(hz,t>.19f?1.f:-1.f,
+                                                t>.03f && t<.21f?.65f:0.f,.7f,1.f);
+                    if(!std::isfinite(frame.mid+frame.side) || std::abs(frame.mid)>3.f ||
+                       std::abs(frame.side)>3.f)return false;
+                    if((t<=.03f || t>.221f) && (frame.mid!=0 || frame.side!=0))return false;
+                    rms+=frame.mid*frame.mid;
+                    sidePower+=frame.side*frame.side;
+                }
+                if(rms<1.e-7*sr || sidePower<1.e-9*sr)return false;
+                if(player.position!=.17f*mutagen::concert::Bank::rate)return false;
             }
             for (int key : {34, 57, 76, 99})
             for (const auto mics : {0.f, .5f, 1.f})
@@ -368,6 +458,62 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
         }
     }
    #endif
+   #if AIMS_LEAD_TEXTURE
+    {
+        auto knob = [&] (const char* id, float v) { state.getParameter (id)->setValueNotifyingHost (v); };
+        for (const auto& spec : mutagen::texture::controls)
+        {
+            patch.removeChild (patch.getChildWithProperty ("id", spec.id), nullptr);
+            knob (spec.id, .6f);
+        }
+        juce::MemoryBlock saved;
+        p.getStateInformation (saved);
+        knob ("TXMIX", 0.f);
+        p.setStateInformation (saved.getData(), int (saved.getSize()));
+        for (const auto& spec : mutagen::texture::controls)
+            if (std::abs (state.getParameter (spec.id)->getValue() - .6f) > .0001f) return false;
+        for (float sr : { 22050.f, 44100.f, 48000.f, 96000.f, 192000.f })
+        {
+            mutagen::texture::Bank bank;
+            mutagen::texture::Voice a, b;
+            mutagen::tone::Voice source;
+            bank.prepare (state, sr);
+            knob ("TXMIX", 1.f);
+            knob ("TXWIDE", .7f);
+            knob ("TXSHIFT", .5f);
+            knob ("TXKEY", 1.f);
+            knob ("TXFOCUS", .28f);
+            bank.read();
+            a.start (60, bank);
+            b.start (60, bank);
+            double mm = 0, ss = 0, ms = 0;
+            for (int i = 0; i < 48000; ++i)
+            {
+                const auto v = a.render (bank, source, 0.f, 261.63f);
+                if (! std::isfinite (v) || ! std::isfinite (a.side) ||
+                    v != b.render (bank, source, 0.f, 261.63f) || a.side != b.side) return false;
+                mm += v * v;
+                ss += a.side * a.side;
+                ms += v * a.side;
+            }
+            if (mm < 2100 || mm > 12800 || std::abs (ms) > mm * .07 ||
+                ss < .38 * mm || ss > .61 * mm) return false;
+            for (int i = 0; i < 8192; ++i)
+            {
+                const auto hz = 37.f * std::exp2 (float (i) / 1024.f);
+                const auto v = a.render (bank, source, 0.f, hz);
+                if (! std::isfinite (v) || std::abs (v) > 4.f) return false;
+            }
+            knob ("TXMIX", 0.f);
+            knob ("TXPHASE", .5f);
+            bank.read();
+            for (int i = 0; i < 400; ++i) a.render (bank, source, .25f, 440.f);
+            if (a.render (bank, source, .25f, 440.f) != .25f || a.side != 0.f) return false;
+        }
+        knob ("TXMIX", 1.f);
+        std::cout << "Texture controls, pitch sweeps, stereo power, dry bypass and repeatability passed. ";
+    }
+   #endif
    #if AIMS_INSTRUMENT_FLAVOR == 20
     patch.removeChild (patch.getChildWithProperty ("id", "ACDEPTH"), nullptr);
     state.getParameter ("ACDEPTH")->setValueNotifyingHost (1.f);
@@ -403,6 +549,13 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
     {
         const auto* parameter=state.getParameter (dial.id);
         if (std::abs (parameter->getValue() - parameter->getDefaultValue()) > .0001f) return false;
+    }
+   #endif
+   #if AIMS_LEAD_TEXTURE
+    for (const auto& spec : mutagen::texture::controls)
+    {
+        auto* param = state.getParameter (spec.id);
+        if (std::abs (param->getValue() - param->getDefaultValue()) > .0001f) return false;
     }
    #endif
     if (blend->getValue() != 0.f) return false;
