@@ -1433,6 +1433,9 @@ private:
             { "ACEXCITE", mutagen::acoustic::macros[0], "Articulation and strength" },
             { "ACSHAPE", mutagen::acoustic::macros[1], "Resonant character" },
             { "ACMOTION", mutagen::acoustic::macros[2], "Movement of sustained notes" },
+           #if AIMS_INSTRUMENT_FLAVOR == 20
+            { "ACDEPTH", "Choir Depth", "Blend in four independently pitched singers" },
+           #endif
             { "CUTOFF", "Tone", "High frequency roll-off" },
             { "AMPATTACK", "Attack", "Time to reach full level" },
             { "AMPRELEASE", "Release", "Note-off decay" },

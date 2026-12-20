@@ -92,7 +92,15 @@ struct Voice
 {
     static constexpr float tau = 6.28318530718f;
     struct Mode { float x=1, y=0, sn=0, cs=1, value=0, step=0; };
-    std::array<Mode, 24> modes {};
+   #if AIMS_INSTRUMENT_FLAVOR == 20
+    // The first 24 oscillators keep the original five patches unchanged.
+    // The optional section adds four singers with independent intonation.
+    static constexpr size_t capacity = 24 + 4 * 10;
+    float sectionDepth = 0, keyPhase = 0;
+   #else
+    static constexpr size_t capacity = 24;
+   #endif
+    std::array<Mode, capacity> modes {};
     float noise = 0, amplitude = 0, breath = 0, pulse = 0;
     std::uint32_t rng = 12317;
     int count = 0, clock = 0;
@@ -101,6 +109,9 @@ struct Voice
     {
         *this = Voice {};
         rng = 354141u * std::uint32_t (key + 1);
+       #if AIMS_INSTRUMENT_FLAVOR == 20
+        keyPhase = .722f * float (key % 17);
+       #endif
         for (size_t i = 0; i < modes.size(); ++i)
         {
             const float phase = .617f * float (i * i + 1) + .013f * key;
@@ -120,7 +131,7 @@ struct Voice
         // Refresh the resonances at the current sounding pitch, including
         // wheel bends and modulation, independent of sample rate.
         const float pressure = std::clamp (.56f * force + .67f * velocity, .08f, 1.18f);
-        std::array<float,24> gains {}, frequencies {};
+        std::array<float,capacity> gains {}, frequencies {};
         float power = 0;
         int used = 0;
         const auto add = [&] (float frequency, float gain)
@@ -291,6 +302,42 @@ struct Voice
             if (i <= 8)
                 add (partial * (1.f + motion*(.008f + .0035f*std::sin (tau*t*4.13f))), gain * motion);
         }
+       #if AIMS_INSTRUMENT_FLAVOR == 20
+        if (sectionDepth > .0001f)
+        {
+            // Place the singers around the centre pitch. Offsets are in
+            // frequency ratios. The vowel peaks stay in Hz and the
+            // vibrato builds gradually after the consonant.
+            const auto centre = 1.f - .73f * sectionDepth;
+            for (int i = 0; i < used; ++i) gains[size_t (i)] *= centre;
+            power *= centre * centre;
+            for (int j = 0; j < 4; ++j)
+            {
+                const float seat = float (j) - 1.5f;
+                const float phase = keyPhase + 2.39996f * j;
+                const float drift = std::sin (phase + tau * (.39f + .083f * j) * t);
+                const float vibrato = std::sin (phase + tau * (4.62f + .421f * j) * t);
+                const float spread = (.0014f + .0034f * motion) * seat;
+                const float pitch = hz * (1.f + spread + .0019f * drift
+                                        + (.0026f + .0031f * motion) * amount * vibrato
+                                        - .012f * std::exp (-(37.f + 7.f * j) * t));
+                const float size = 1.f + .056f * seat + .011f * drift;
+                const float onset = std::clamp ((t - .005f * j) * (29.f - 3.f * j), 0.f, 1.f);
+                const float level = .61f * sectionDepth * onset * (.94f + .06f * drift);
+                for (int i = 1; i <= 10; ++i)
+                {
+                    const float partial = float (i) * pitch;
+                    const float x = partial / size;
+                    const float throat = .049f + (i == 1 ? .30f : 0.f)
+                                       + 1.24f * bell (x, f1, 133.f)
+                                       + .99f * bell (x, f2, 165.f)
+                                       + .51f * bell (x, f3, 244.f)
+                                       + .28f * bell (x, 3460.f, 390.f);
+                    add (partial, level * throat / std::pow (float (i), program == 4 ? 1.3f : .69f));
+                }
+            }
+        }
+       #endif
         amplitude = .61f * (.98f + .02f*std::sin (tau*3.94f*t));
         breath = force * (.059f + .18f*std::exp (-26.f*t));
         juce::ignoreUnused (pressure);

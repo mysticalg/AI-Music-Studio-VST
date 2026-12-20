@@ -1,6 +1,16 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
-## Mutagen Studio 0.4.10
+## Mutagen Studio 0.4.13
+
+**AI Choir** adds a Choir Depth control. At zero it preserves the original
+five patches. Raise it to blend in four singers with independent tuning,
+vowel resonances, vibrato and staggered attacks. The **Full Ahs** and
+**Symphonic Oohs** fingerprints set both Choir Depth and Vowel. These
+settings travel with the project and with exported tone profiles.
+
+The **Chime Bars** fingerprint for AI Mallets combines a short bright
+inharmonic strike with a longer pitched ring. Adjust the first mode ratio
+and level on the Response page to match the bar material.
 
 The default build supplies 25 instruments to Mutagen. The workstation adds
 Clean Guitar and 14 inserts from its own `native/fx` directory. Use JUCE

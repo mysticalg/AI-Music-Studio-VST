@@ -5404,6 +5404,9 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     else
    #endif
    #if AIMS_MODELLED_INSTRUMENT
+   #if AIMS_INSTRUMENT_FLAVOR == 20
+    voice.acoustic.sectionDepth = params.sectionDepth;
+   #endif
     s = voice.acoustic.render (baseHz, 1.f / static_cast<float> (currentSampleRate), params.sampleBank,
                                voice.noteAge, voice.velocity, params.excite, params.shape, params.motion);
    #else
@@ -6152,6 +6155,9 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
         renderParams.excite = paramValue (apvts, "ACEXCITE") * .01f;
         renderParams.shape = paramValue (apvts, "ACSHAPE") * .01f;
         renderParams.motion = paramValue (apvts, "ACMOTION") * .01f;
+       #if AIMS_INSTRUMENT_FLAVOR == 20
+        renderParams.sectionDepth = paramValue (apvts, "ACDEPTH") * .01f;
+       #endif
        #endif
         renderParams.sampleStart = paramValue (apvts, "SAMPLESTART");
         renderParams.sampleEnd = juce::jlimit (0.02f, 1.0f, paramValue (apvts, "SAMPLEEND"));
@@ -7071,6 +7077,17 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
     if (xmlState != nullptr && xmlState->hasTagName (apvts.state.getType()))
     {
         auto restoredState = juce::ValueTree::fromXml (*xmlState);
+       #if AIMS_INSTRUMENT_FLAVOR == 20
+        // Loading a legacy project into a previously edited instance
+        // must restore the original two-voice sound.
+        if (! restoredState.getChildWithProperty ("id", "ACDEPTH").isValid())
+        {
+            juce::ValueTree depth ("PARAM");
+            depth.setProperty ("id", "ACDEPTH", nullptr);
+            depth.setProperty ("value", 0.f, nullptr);
+            restoredState.addChild (depth, -1, nullptr);
+        }
+       #endif
         if constexpr (! isDrumFlavor())
         {
             mutagen::tone::migrate (restoredState);
@@ -8229,6 +8246,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
     if constexpr (! isDrumFlavor())
         for (const auto& spec : mutagen::harmonic::controls)
             params.push_back (mutagen::harmonic::parameter (spec));
+   #if AIMS_INSTRUMENT_FLAVOR == 20
+    params.push_back (std::make_unique<juce::AudioParameterFloat> ("ACDEPTH", "Choir Depth", 0.f, 100.f, 0.f));
+   #endif
     return { params.begin(), params.end() };
 }
 

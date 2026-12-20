@@ -20,6 +20,7 @@ struct Profile
     float attackMs = 0, sustain = 0, releaseMs = 0, width = 0;
     float decay = 0, damping = 0, strike = 0, air = 0, stretch = 0, beating = 0;
     float touch = 0, keyTilt = .5f;
+    float choirDepth = 0, vowel = 0;
     std::array<Mode,4> modes{{{1.5f,0.f},{2.71f,0.f},{5.42f,0.f},{8.93f,0.f}}};
 };
 
@@ -185,6 +186,17 @@ inline const std::vector<Reference>& references()
             101,.88f,424,.02f,.063f,.033f,.038f,0,.58f,.32f);
         add("Bright Choral Ee","AI Choir","Bright Ee",{0,100,28,6,14,7,14,35,48,16,27,10,9,3,1},
             54,.95f,260,.02f,.018f,.042f,.049f,0,.32f,.37f);
+        add("Full Ahs","AI Choir","Mixed Choir",{0,91,100,69,54,37,26,19,24,18,11,7,4,3,1},
+            85,.94f,207,.012f,.024f,.03f,.054f,0,.58f,.38f);
+        v.back().choirDepth=.92f;
+        v.back().vowel=.06f;
+        add("Symphonic Oohs","AI Choir","Chamber Oo",{0,100,67,19,21,16,9,6,4,3,2,2,1},
+            106,.91f,294,.018f,.043f,.02f,.033f,0,.45f,.36f);
+        v.back().choirDepth=.78f;
+        v.back().vowel=.47f;
+        add("Chime Bars","AI Mallets","Concert Vibraphone",{0,100,2,1,23,1,0,0,1},
+            3,.51f,409,.33f,.67f,.16f,.009f,0,.07f,.64f);
+        v.back().modes[0]={10.45f,.23f};
         return v;
     }();
     return entries;

@@ -478,6 +478,9 @@ private:
        #endif
        #if AIMS_MODELLED_INSTRUMENT
         float excite = 0, shape = 0, motion = 0;
+       #if AIMS_INSTRUMENT_FLAVOR == 20
+        float sectionDepth = 0;
+       #endif
        #endif
         float sampleStart = 0.0f;
         float sampleEnd = 1.0f;

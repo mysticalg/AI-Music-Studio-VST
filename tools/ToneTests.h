@@ -108,7 +108,17 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
         setFingerprint (state, nullptr);
         if (blend->getValue() > 0.f) return false;
         p.setStateInformation (saved.getData(), int (saved.getSize()));
-        if (std::abs (blend->getValue() - .86f) > .001f) return false;
+        float expectedBlend = .86f;
+       #if AIMS_INSTRUMENT_FLAVOR == 20
+        const auto* depth = state.getParameter ("ACDEPTH");
+        if (depth == nullptr || std::abs (depth->getValue() - source.choirDepth) > .001f) return false;
+        if (source.choirDepth > 0.f)
+        {
+            expectedBlend = .16f;
+            if (std::abs (state.getParameter ("ACSHAPE")->getValue() - source.vowel) > .001f) return false;
+        }
+       #endif
+        if (std::abs (blend->getValue() - expectedBlend) > .001f) return false;
         for (size_t i = 0; i < ratios.size(); ++i)
             if (std::abs (state.getParameter (controls[i+1].id)->getValue() - source.partials[i]) > .0001f)
                 return false;
@@ -138,6 +148,10 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
         p.panicAllNotes();
     }
     auto patch = state.copyState();
+   #if AIMS_INSTRUMENT_FLAVOR == 20
+    patch.removeChild (patch.getChildWithProperty ("id", "ACDEPTH"), nullptr);
+    state.getParameter ("ACDEPTH")->setValueNotifyingHost (1.f);
+   #endif
    #if defined(MUTAGEN_RECORDED_VOICES)
     patch.removeChild (patch.getChildWithProperty ("id", "RECVOICE"), nullptr);
     patch.removeChild (patch.getChildWithProperty ("id", "RECMIX"), nullptr);
@@ -151,6 +165,9 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
     juce::MemoryBlock legacy;
     juce::AudioProcessor::copyXmlToBinary (*patch.createXml(), legacy);
     p.setStateInformation (legacy.getData(), int (legacy.getSize()));
+   #if AIMS_INSTRUMENT_FLAVOR == 20
+    if (state.getParameter ("ACDEPTH")->getValue() != 0.f) return false;
+   #endif
    #if defined(MUTAGEN_RECORDED_VOICES)
     if (microphone->getValue() != 0.f) return false;
    #endif

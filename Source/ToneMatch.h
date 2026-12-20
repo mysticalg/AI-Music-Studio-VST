@@ -99,6 +99,24 @@ inline void setFingerprint (juce::AudioProcessorValueTreeState& state, const Pro
             values[modeStart + 2*i + 1] = tone->modes[i].amplitude * 100.f;
         }
     }
+   #if AIMS_INSTRUMENT_FLAVOR == 20
+    const float depth = tone == nullptr ? 0.f : tone->choirDepth;
+    const auto set = [&] (const char* id, float value)
+    {
+        if (auto* p = state.getParameter (id))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (value);
+            p->endChangeGesture();
+        }
+    };
+    set ("ACDEPTH", depth);
+    if (depth > 0.f)
+    {
+        set ("ACSHAPE", tone->vowel);
+        values[0] = 16.f;
+    }
+   #endif
     // Send ordinary edits to the host. Its project snapshot remains
     // self-contained even if a personal tone is later renamed or moved.
     for (size_t i = 0; i < numControls; ++i)
