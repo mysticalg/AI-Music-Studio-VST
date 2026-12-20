@@ -1268,6 +1268,19 @@ private:
         }
         auto& gate=movement.group ("Rhythm gate");
         gate.add ("RHYTHMGATE_RATE","Rate");gate.add ("RHYTHMGATE_DEPTH","Depth");
+       #if AIMS_STRIKE_FM
+        auto& strike = page ("FM layer");
+        for (size_t first : { 0u, 4u })
+        {
+            strike.row (1);
+            auto& layer = strike.group (first ? "Modulation envelope and bell" : "Frequency modulation");
+            for (size_t i = first; i < first + 4; ++i)
+            {
+                const auto& spec = mutagen::strike::controls[i];
+                layer.add (spec.id, spec.caption);
+            }
+        }
+       #endif
         if (!acoustic || name=="Sampler")
         {
             auto& layers=page ("Voices");

@@ -205,6 +205,48 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
         p.panicAllNotes();
     }
     auto patch = state.copyState();
+   #if AIMS_STRIKE_FM
+    {
+        if (! choosePage (editor, "FM layer") || playableDials (editor) != 8) return false;
+        if (! writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f),
+                        output.getSiblingFile (output.getFileNameWithoutExtension() + "-fm.png"))) return false;
+        if (! choosePage (editor, "Match")) return false;
+        mutagen::strike::Settings fm {};
+        for (size_t i = 0; i < fm.size(); ++i)
+        {
+            const auto& dial = mutagen::strike::controls[i];
+            patch.removeChild (patch.getChildWithProperty ("id", dial.id), nullptr);
+            auto* param = state.getParameter (dial.id);
+            if (!param || std::abs (param->getValue() - param->getDefaultValue()) > .0001f) return false;
+            param->setValueNotifyingHost (.76f);
+            fm[i] = param->convertFrom0to1 (.76f);
+        }
+        juce::MemoryBlock changed;
+        p.getStateInformation (changed);
+        p.setStateInformation (original.getData(), int (original.getSize()));
+        if (state.getParameter ("STRIKEMIX")->getValue() != 0.f) return false;
+        p.setStateInformation (changed.getData(), int (changed.getSize()));
+        for (const auto& dial : mutagen::strike::controls)
+            if (std::abs (state.getParameter (dial.id)->getValue() - .76f) > .0001f) return false;
+        for (float sr : { 22050.f, 44100.f, 48000.f, 96000.f, 192000.f })
+        {
+            mutagen::strike::Voice voice;
+            float energy = 0;
+            for (int j = 0; j < 8192; ++j)
+            {
+                const auto hz = 55.f * std::exp2 (float (j) / 1024.f);
+                const auto v = voice.apply (0.f, fm, hz, 1.f/sr, float(j)/sr, .7f);
+                if (!std::isfinite (v) || std::abs (v)>1.1f) return false;
+                energy += v*v;
+            }
+            if (energy < 12.f) return false;
+            auto off = fm;
+            off[0] = 0.f;
+            for (int j = 0; j < 64; ++j) voice.apply (.35f, off, 110.f, 1.f/sr, .5f, .5f);
+            if (voice.apply (.35f, off, 110.f, 1.f/sr, .5f, .5f) != .35f) return false;
+        }
+    }
+   #endif
    #if AIMS_INSTRUMENT_FLAVOR == 20
     patch.removeChild (patch.getChildWithProperty ("id", "ACDEPTH"), nullptr);
     state.getParameter ("ACDEPTH")->setValueNotifyingHost (1.f);
@@ -227,6 +269,13 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
    #endif
    #if defined(MUTAGEN_RECORDED_VOICES)
     if (microphone->getValue() != 0.f) return false;
+   #endif
+   #if AIMS_STRIKE_FM
+    for (const auto& dial : mutagen::strike::controls)
+    {
+        auto* param = state.getParameter (dial.id);
+        if (std::abs (param->getValue() - param->getDefaultValue()) > .0001f) return false;
+    }
    #endif
     if (blend->getValue() != 0.f) return false;
     if (std::abs (state.getParameter ("HEQ01")->getValue()-.5f)>.001f) return false;

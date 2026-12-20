@@ -20,6 +20,10 @@
 #if AIMS_INSTRUMENT_FLAVOR == 7
 #include "SessionTones.h"
 #endif
+#define AIMS_STRIKE_FM (AIMS_INSTRUMENT_FLAVOR == 19 || AIMS_INSTRUMENT_FLAVOR == 23)
+#if AIMS_STRIKE_FM
+#include "StrikeFM.h"
+#endif
 #define AIMS_MODELLED_INSTRUMENT (AIMS_INSTRUMENT_FLAVOR >= 18 && AIMS_INSTRUMENT_FLAVOR <= 24)
 #if AIMS_MODELLED_INSTRUMENT
 #include "AcousticModels.h"
@@ -261,6 +265,9 @@ private:
        #endif
        #if AIMS_MODELLED_INSTRUMENT
         mutagen::acoustic::Voice acoustic;
+       #if AIMS_STRIKE_FM
+        mutagen::strike::Voice fmStrike;
+       #endif
        #endif
         bool active = false;
         bool arpControlled = false;
@@ -480,6 +487,9 @@ private:
        #endif
        #if AIMS_MODELLED_INSTRUMENT
         float excite = 0, shape = 0, motion = 0;
+       #if AIMS_STRIKE_FM
+        mutagen::strike::Settings fmStrike {};
+       #endif
        #if AIMS_INSTRUMENT_FLAVOR == 20
         float sectionDepth = 0;
        #endif

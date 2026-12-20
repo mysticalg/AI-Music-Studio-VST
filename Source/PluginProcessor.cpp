@@ -3956,6 +3956,9 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
    #endif
    #if AIMS_MODELLED_INSTRUMENT
     voice.acoustic.start (midiNote);
+   #if AIMS_STRIKE_FM
+    voice.fmStrike = {};
+   #endif
    #endif
     voice.velocity = velocity;
     voice.phase = 0.0f;
@@ -5935,6 +5938,10 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
    #if defined(MUTAGEN_RECORDED_VOICES)
     s = voice.recording.render (s, baseHz, params.recordedMix);
    #endif
+   #if AIMS_STRIKE_FM
+    s = voice.fmStrike.apply (s, params.fmStrike, baseHz, 1.f / static_cast<float> (currentSampleRate),
+                              voice.noteAge, voice.velocity);
+   #endif
     if constexpr (! isDrumFlavor())
     {
         s = voice.matchVoice.apply (matching, s, baseHz, voice.velocity);
@@ -6174,6 +6181,10 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
         renderParams.excite = paramValue (apvts, "ACEXCITE") * .01f;
         renderParams.shape = paramValue (apvts, "ACSHAPE") * .01f;
         renderParams.motion = paramValue (apvts, "ACMOTION") * .01f;
+       #if AIMS_STRIKE_FM
+        for (size_t i = 0; i < renderParams.fmStrike.size(); ++i)
+            renderParams.fmStrike[i] = paramValue (apvts, mutagen::strike::controls[i].id);
+       #endif
        #if AIMS_INSTRUMENT_FLAVOR == 20
         renderParams.sectionDepth = paramValue (apvts, "ACDEPTH") * .01f;
        #endif
@@ -7096,6 +7107,16 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
     if (xmlState != nullptr && xmlState->hasTagName (apvts.state.getType()))
     {
         auto restoredState = juce::ValueTree::fromXml (*xmlState);
+       #if AIMS_STRIKE_FM
+        for (const auto& spec : mutagen::strike::controls)
+            if (! restoredState.getChildWithProperty ("id", spec.id).isValid())
+            {
+                juce::ValueTree param ("PARAM");
+                param.setProperty ("id", spec.id, nullptr);
+                param.setProperty ("value", spec.initial, nullptr);
+                restoredState.addChild (param, -1, nullptr);
+            }
+       #endif
        #if AIMS_INSTRUMENT_FLAVOR == 12
         if (! restoredState.getChildWithProperty ("id", "SECBOW").isValid())
         {
@@ -8302,6 +8323,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
    #elif AIMS_INSTRUMENT_FLAVOR == 12 && defined(MUTAGEN_RECORDED_VOICES)
     params.push_back (std::make_unique<juce::AudioParameterChoice> ("SECBOW", "Section Bowing",
         juce::StringArray { "As played", "Spiccato", "Tremolo" }, 0));
+   #endif
+   #if AIMS_STRIKE_FM
+    for (const auto& spec : mutagen::strike::controls)
+        params.push_back (std::make_unique<juce::AudioParameterFloat> (spec.id, spec.label,
+                                                                       spec.lo, spec.hi, spec.initial));
    #endif
     if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
         for (int pad=mutagen::percussion::first; pad<=mutagen::percussion::last; ++pad)

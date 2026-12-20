@@ -13,6 +13,12 @@ On Strings, **Bowing** selects a short spiccato or a sustained tremolo. **As pla
 
 Match and Harmonics start neutral. The five recorded performance fingerprints select their matching articulation on Strings or Choir and start at full recorded mix. Switching back to a modelled fingerprint or resetting Match clears this articulation. The host can automate these edits. Clean Guitar has its own editor and performance model in the host repository. It uses the guitar bank and the harmonic filters there. The pad instruments use per-pad and drum controls.
 
+## FM layer on Electric Piano and Mallets
+
+Raise **Blend** to mix a frequency-modulated tone with the model or its recorded voice. Start with **Ratio** at 2 and raise **Index** for a brighter strike. **Velocity** scales the brightness with MIDI velocity. **Decay** is the time in milliseconds for the initial modulation to fall by about two thirds of the distance to **Sustain**. Set Sustain to zero for a pure tone at the end of the strike. The amplitude envelope controls the length of the note separately.
+
+**Bell ratio** sets the frequency of a short additional resonance relative to the played key. Try fractional ratios for metallic bars. **Bell level** sets its strength. These oscillators follow pitch bend, and reduce their high-frequency content near the sample rate limit. The harmonic filters and effects follow the blend. All eight dials can be automated. Blend starts at zero on factory programs and when loading a project from before this feature.
+
 ## Banks
 
 The 46 recorded voices across 15 instruments contain 991 pitched samples, including 16 layered choral notes. The instrument finds the closest recorded key, compensates measured pitch and blends available dynamics by velocity. Decaying notes play through their tails. Sustained notes use individually selected loops. The shared, immutable bank decodes outside note playback.
