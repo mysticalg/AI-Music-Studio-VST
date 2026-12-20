@@ -20,7 +20,10 @@
 #if AIMS_INSTRUMENT_FLAVOR == 7
 #include "SessionTones.h"
 #endif
-#if AIMS_INSTRUMENT_FLAVOR == 12 && defined(MUTAGEN_RECORDED_VOICES)
+#if AIMS_INSTRUMENT_FLAVOR == 13 && defined(MUTAGEN_RECORDED_VOICES)
+#define AIMS_ADAGIO 1
+#include "Soloist.h"
+#elif AIMS_INSTRUMENT_FLAVOR == 12 && defined(MUTAGEN_RECORDED_VOICES)
 #define AIMS_ADAGIO 1
 #include "Adagio.h"
 #else
@@ -150,6 +153,10 @@ private:
     mutagen::harmonic::Bank harmonics;
    #if defined(MUTAGEN_RECORDED_VOICES)
     const mutagen::recital::Bank& performer = mutagen::recital::Bank::shared();
+   #if AIMS_ADAGIO
+    const mutagen::concert::Bank& stage = mutagen::concert::Bank::shared();
+    mutagen::concert::Analysis bowAnalysis;
+   #endif
    #endif
     enum class InstrumentFlavor
     {

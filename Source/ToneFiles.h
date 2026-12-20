@@ -57,6 +57,7 @@ inline juce::Result readProfile (const juce::File& file, Profile& f, juce::var& 
     f.recordedVoice = data.hasProperty ("recorded_voice") ? value (data["recorded_voice"]) : 0.f;
     f.bowing = data.hasProperty ("section_bowing") ? value (data["section_bowing"]) : 0.f;
     f.adagioVoice = data.hasProperty ("adagio_voice") ? value (data["adagio_voice"]) : 0.f;
+    f.soloVoice = data.hasProperty ("solo_voice") ? value (data["solo_voice"]) : 0.f;
     f.modes = Profile{}.modes;
     if (data.hasProperty ("resonances"))
     {

@@ -131,7 +131,7 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
     {
         const char* id = "RECVOICE";
         int selected = i;
-       #if AIMS_ADAGIO
+       #if AIMS_ADAGIO && AIMS_INSTRUMENT_FLAVOR == 12
         if (i > 4)
         {
             id = "SECBOW";
@@ -177,11 +177,17 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
         if (blend->getValue() > 0.f) return false;
         p.setStateInformation (saved.getData(), int (saved.getSize()));
         float expectedBlend = .86f;
-       #if AIMS_ADAGIO
+       #if AIMS_ADAGIO && AIMS_INSTRUMENT_FLAVOR == 13
+        if (source.soloVoice > 0.f) expectedBlend = 0.f;
+        if (source.soloVoice > 0.f && std::abs (microphone->getValue() - source.soloVoice) > .001f) return false;
+        if (state.getParameter ("ADBLEND")->getValue() != (source.soloVoice > 0.f ? 1.f : 0.f)) return false;
+       #endif
+       #if AIMS_ADAGIO && AIMS_INSTRUMENT_FLAVOR == 12
         if (source.bowing > 0.f || source.adagioVoice > 0.f) expectedBlend = 0.f;
         if (std::abs (state.getParameter ("SECBOW")->getValue() - source.bowing) > .001f) return false;
         if (source.adagioVoice > 0.f && std::abs (microphone->getValue() - source.adagioVoice) > .001f) return false;
         if (state.getParameter ("ADBLEND")->getValue() != (source.adagioVoice > 0.f ? 1.f : 0.f)) return false;
+        if (state.getParameter ("ADSTAGE")->getValue() != (source.adagioVoice > 0.f ? 1.f : 0.f)) return false;
        #endif
        #if AIMS_INSTRUMENT_FLAVOR == 20
        #if defined(MUTAGEN_RECORDED_VOICES)
@@ -228,7 +234,7 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
     auto patch = state.copyState();
    #if AIMS_ADAGIO
     {
-        if (! choosePage (editor, "Adagio") || playableDials (editor) != 10) return false;
+        if (! choosePage (editor, AIMS_INSTRUMENT_FLAVOR == 13 ? "Solo bow" : "Adagio") || playableDials (editor) != 12) return false;
         if (! writePng (editor.createComponentSnapshot (editor.getLocalBounds(), true, 1.0f),
                         output.getSiblingFile (output.getFileNameWithoutExtension() + "-adagio.png"))) return false;
         if (! choosePage (editor, "Match")) return false;
@@ -240,23 +246,75 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
             parameter->setValueNotifyingHost (.87f);
         }
         blend->setValueNotifyingHost (.67f);
-        mutagen::adagio::Settings bow {1.f,.018f,.75f,.32f,.75f,.8f,.87f,.44f,.72f,.25f};
+        mutagen::concert::Analysis analysis;
+        const auto& stage = mutagen::concert::Bank::shared();
+        if (!stage.ready) return false;
+        // At 1.5x, this tone lies above destination Nyquist. A folded
+        // component at 0.4 cycles per sample would otherwise be loud.
+        std::array<mutagen::concert::Stereo,4096> probe{};
+        for(size_t i=0;i<probe.size();++i)
+            probe[i]={std::sin(.8f*mutagen::tone::tau*.5f*float(i)),
+                      std::sin(.1f*mutagen::tone::tau*float(i))};
+        double fold=0, pass=0;
+        for(double at=0;at<4000;at+=1.5)
+        {
+            const auto y=stage.filter.read(probe.data(),at,1.5);
+            fold+=y.mid*y.mid;
+            pass+=y.side*y.side;
+        }
+        std::cout << "Transposed stopband " << 10*std::log10(fold/pass) << " dB. ";
+        if (!(pass>1250 && pass<1430 && fold/pass<.00001)) return false;
+        for (const auto& section : stage.sections)
+            for (const auto& layer : section.samples)
+            {
+                auto sample = mutagen::concert::Cursor{};
+                sample.start (&layer, 32000., 0.f, 1.f);
+                sample.position = layer.end - 64.;
+                for (int i=0; i<256; ++i)
+                {
+                    const auto frame = sample.next (float(layer.frequency), -1.f);
+                    if (!std::isfinite(frame.mid+frame.side)) return false;
+                }
+                if (std::abs(sample.position-layer.start-mutagen::concert::Bank::overlap-192.) > .01)
+                    return false;
+                sample.tail = layer.length()-1.;
+                for (int i=0; i<8; ++i) sample.next (float(layer.frequency), 1.f);
+                const auto rest = sample.next (float(layer.frequency), 1.f);
+                if (rest.mid != 0 || rest.side != 0) return false;
+            }
+        mutagen::adagio::Settings bow {1.f,.018f,.75f,.32f,.75f,.8f,.87f,.44f,.72f,.25f,0.f,.85f};
         for (const double sr : {22050., 44100., 48000., 96000., 192000.})
         {
             mutagen::tone::Bank spectral;
             spectral.prepare (state, sr);
-            for (int key : {34, 57, 76, 99})
             {
+                mutagen::concert::Spectrum response;
+                for(int i=0;i<4096;++i)
+                {
+                    const auto y=response.next(probe[i],analysis,440.f,spectral,0.f,false);
+                    if(i>=mutagen::concert::Analysis::size-1)
+                    {
+                        const auto expected=probe[i-mutagen::concert::Analysis::size+1];
+                        if(std::abs(y.mid-expected.mid)>.000003f || std::abs(y.side-expected.side)>.000003f)
+                            return false;
+                    }
+                }
+            }
+            for (int key : {34, 57, 76, 99})
+            for (const auto mics : {0.f, .5f, 1.f})
+            {
+                bow[10] = mics;
                 mutagen::adagio::Voice desk;
                 mutagen::tone::Voice lead;
-                desk.start (bank, bow, 0, key, .7f, .4f, sr);
+                desk.start (bank, stage, bow, 0, key, .7f, .4f, sr);
                 lead.start (key);
                 double power = 0., sides = 0.;
                 for (int i=0; i<int(.32 * sr); ++i)
                 {
                     const float age=float(i/sr);
                     const float hz=440.f * std::exp2 ((key-69.f)/12.f + .007f * std::sin(age * 40.f));
-                    const float mid=desk.play (0.f, bow, spectral, lead, age, hz, .7f);
+                    if (i==int(.23*sr)) desk.offAge=0.f;
+                    const float mid=desk.play (0.f, bow, spectral, analysis, lead, age, hz, .7f);
                     if (!std::isfinite(mid) || !std::isfinite(desk.side) ||
                         std::abs(mid) > 9.f || std::abs(desk.side) > 9.f) return false;
                     power += mid*mid;
@@ -265,7 +323,7 @@ inline bool tones (AdvancedVSTiAudioProcessor& p, juce::AudioProcessorEditor& ed
                 if (power < 1.e-5 || sides < 1.e-5) return false;
             }
         }
-        std::cout << "Adagio desk, pitch and stereo controls passed at five rates. ";
+        std::cout << "Concert samples, loop, release and Adagio controls passed at five rates. ";
     }
    #endif
    #if AIMS_STRIKE_FM

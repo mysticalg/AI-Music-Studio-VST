@@ -21,7 +21,7 @@ struct Profile
     float decay = 0, damping = 0, strike = 0, air = 0, stretch = 0, beating = 0;
     float touch = 0, keyTilt = .5f;
     float choirDepth = 0, vowel = 0;
-    float recordedVoice = 0, bowing = 0, adagioVoice = 0;
+    float recordedVoice = 0, bowing = 0, adagioVoice = 0, soloVoice = 0;
     int recordings = 0;
     std::array<Mode,4> modes{{{1.5f,0.f},{2.71f,0.f},{5.42f,0.f},{8.93f,0.f}}};
 };

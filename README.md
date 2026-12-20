@@ -1,6 +1,19 @@
 # AdvancedVSTi Bundled Instruments (JUCE VST3)
 
-## Mutagen Studio 0.4.13
+## Mutagen Studio 0.4.14
+
+**AI Strings** now includes 70 sustained stereo section recordings from
+VSCO 2 Community Edition. Choose an Adagio fingerprint, then use **Concert
+Mics** for the balance between the recorded section and the legacy blend.
+**Bow Release** follows the recorded end of the stroke. **Bow Spectrum**
+and **Match Blend** shape the recorded harmonics with the editable Match
+partials. At full Concert Mics the sound comes from the players throughout.
+Earlier projects start with the original microphone balance. The instrument
+stores no audio from the imported song.
+
+**AI Violin** uses a single stereo performance for each note on its **Solo bow** page. Choose **Recorded Solo Violin** on Match. **Pitch follow** reduces the tuning motion of the original player so an imported bend can supply the new vibrato. Pressure and velocity can switch the attack between two recorded takes. The original violin remains available with the solo blend at zero.
+
+See [recording sources and build instructions](tools/Recitals.md).
 
 **AI Choir** adds a Choir Depth control. At zero it preserves the original
 five patches. Raise it to blend in four singers with independent tuning,

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(AdvancedVSTi VERSION 0.4.13)
+project(AdvancedVSTi VERSION 0.4.14)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -105,8 +105,16 @@ function(mutagen_recordings destination variant)
   if(EXISTS "${bank}")
     set(asset "${variant}Recitals")
     if(NOT TARGET ${asset})
+      set(recordings "${bank}")
+      if("${variant}" STREQUAL "AIStrings")
+        foreach(section IN ITEMS Violins Violas Cellos)
+          list(APPEND recordings "${CMAKE_CURRENT_SOURCE_DIR}/Source/Recitals/AIStrings/${section}.mtg")
+        endforeach()
+      elseif("${variant}" STREQUAL "AIViolin")
+        list(APPEND recordings "${CMAKE_CURRENT_SOURCE_DIR}/Source/Recitals/AIViolin/Soloist.mtg")
+      endif()
       juce_add_binary_data(${asset} HEADER_NAME MutagenRecitals.h
-          NAMESPACE MutagenRecitals SOURCES "${bank}")
+          NAMESPACE MutagenRecitals SOURCES ${recordings})
       set_target_properties(${asset} PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
     endif()
     target_compile_definitions(${destination} PRIVATE MUTAGEN_RECORDED_VOICES=1)
@@ -146,6 +154,21 @@ function(aims_configure_processor target_name instrument flavor_code)
   endif()
 endfunction()
 
+# JUCE 8.0.15 registers only the icon as a dependency of the Windows
+# resource. Reuse of a Visual Studio build tree after a version bump would
+# otherwise leave Explorer and the installer reporting the previous version.
+function(mutagen_resource_version target)
+    if(NOT WIN32 OR NOT TARGET ${target}_rc_lib)
+        return()
+    endif()
+    get_target_property(mutagen_code_dir ${target} JUCE_GENERATED_SOURCES_DIRECTORY)
+    get_target_property(mutagen_info_file ${target} JUCE_INFO_FILE)
+    add_custom_command(
+        OUTPUT "${mutagen_code_dir}/${target}_resources.rc"
+        APPEND DEPENDS "${mutagen_info_file}"
+    )
+endfunction()
+
 function(aims_plugin target_name product_name plugin_code flavor_code bundle_id synth)
   juce_add_plugin(${target_name}
       COMPANY_NAME "AI Music Studio"
@@ -161,6 +184,7 @@ function(aims_plugin target_name product_name plugin_code flavor_code bundle_id 
       FORMATS ${AIMS_FORMATS}
       PRODUCT_NAME "${product_name}")
 
+  mutagen_resource_version(${target_name})
   juce_generate_juce_header(${target_name})
   aims_configure_processor(${target_name} ${target_name} ${flavor_code})
   if(MSVC AND TARGET ${target_name}_Standalone)
@@ -170,6 +194,7 @@ function(aims_plugin target_name product_name plugin_code flavor_code bundle_id 
   if(AIMS_BUILD_SCREENSHOT_EXPORTERS AND synth)
     set(exporter "${target_name}ScreenshotExporter")
     juce_add_console_app(${exporter} PRODUCT_NAME "${product_name} Screenshot Exporter")
+    mutagen_resource_version(${exporter})
     juce_generate_juce_header(${exporter})
     target_sources(${exporter} PRIVATE ${AIMS_EXPORTER})
     target_compile_definitions(${exporter} PRIVATE JucePlugin_Name="${product_name}")

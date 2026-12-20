@@ -39,3 +39,8 @@
             .04f,.07f,.04f,.03f,0.f,.23f,.4f);
         v.back().recordings=26;
         v.back().adagioVoice=3.f/4.f;
+        add("Recorded Solo Violin","AI Violin","Solo Legato",
+            {0,91,71,44,24,16,11,8,6,6,3,3,2,1,0},192.5f,0.791f,210,
+            .04f,.07f,.04f,.03f,0.f,.23f,.4f);
+        v.back().recordings=22;
+        v.back().soloVoice=.5f;

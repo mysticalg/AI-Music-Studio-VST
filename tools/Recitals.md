@@ -11,18 +11,29 @@ A project can keep its instrument preset, add a different recorded source, shape
 
 On Strings, **Bowing** selects a short spiccato or a sustained tremolo. **As played** restores the previous voice selection. On Choir, the short and sustained Ah voices use single performances. Choral Ah layers four recordings of one singer, with independent pitch and time adjustments. All three use the same vowel. Try blending the model with the recordings for other colours.
 
-Match and Harmonics start neutral. The eight recorded performance fingerprints select their matching articulation on Strings or Choir and start at full recorded mix. Switching back to a modelled fingerprint or resetting Match clears this articulation. The host can automate these edits. Clean Guitar has its own editor and performance model in the host repository. It uses the guitar bank and the harmonic filters there. The pad instruments use per-pad and drum controls.
+Match and Harmonics start neutral. The nine recorded performance fingerprints select their matching articulation on Strings, Violin or Choir and start at full recorded mix. Switching back to a modelled fingerprint or resetting Match clears this articulation. The host can automate these edits. Clean Guitar has its own editor and performance model in the host repository. It uses the guitar bank and the harmonic filters there. The pad instruments use per-pad and drum controls.
 
 ## Adagio on Strings
 
-On **Match**, load **Adagio Violins**, **Adagio Violas** or **Adagio Cellos**. Each selects the corresponding recorded section and turns up **Blend** on the **Adagio** page. Three sample voices follow the key and velocity, reading different nearby zones at the played pitch. With the recorded voice set to Off the section follows the keyboard register. Set Adagio Blend to zero for the original path.
+On **Match**, load **Adagio Violins**, **Adagio Violas** or **Adagio Cellos**. Each selects the corresponding recorded section and turns up **Blend** on the **Adagio** page. The instrument selects soft and loud takes by pitch and blends them by velocity. With the recorded voice set to Off the section follows the keyboard register. Set Adagio Blend to zero for the original path.
 
 - **Rise ms** sets the time it takes to draw the bow. **Legato** shortens the attack when a nearby note is held or has just been released. **Swell** shapes the pressure during the stroke. The amplitude envelope still controls note release.
-- **Spread** varies the tuning and start times of neighbouring players. **Width** places them across the stereo field. **Vibrato** controls the changing pitch within each stroke.
+- **Concert mics** selects the stereo recordings. At full level, the sound comes entirely from the real players. The bow continues through the long take before it crossfades into a sustain loop. **Bow release** fades into the recorded ending on key-up. Allow enough time on Amp Release to hear it.
+- **Spread** separates the tuning of overlapping layers. **Width** adjusts the stereo field. **Vibrato** adds pitch movement to the players’ own vibrato.
 - **Warmth** softens high harmonics. **Bow air** adds the high frequencies from the recordings.
-- With **Match Blend** raised, the Match partials drive a group of six players alongside the main voice. Raise **Spectrum** to shape the recorded bow with those same partials. The centre and sides follow the tone separately. At zero Match Blend you hear the recorded section without the matched partials.
+- Raise **Spectrum** and **Match Blend** together to filter the recorded bow using the editable Match partials. The centre and sides follow the tone separately. Set **Spectrum** to zero for the unfiltered stereo pair.
+- Turn **Concert mics** down to hear the earlier section sound. Three sample voices play neighbouring zones at the correct pitch. Match Blend brings in six modelled players alongside the main voice.
 
-The ten controls support host automation. Older projects load with Adagio Blend at zero.
+All twelve controls support host automation. Projects saved before Concert Mics was added retain their earlier sound. The new stereo recordings reuse 70 of the existing section performances.
+
+## Solo bow on Violin
+
+Choose **Recorded Solo Violin** on **Match**. The solo bank uses 22 long stereo performances from the solo Violin sustain recordings in VSCO 2 Community Edition. It chooses a single take for each note. Set **Blend** to zero to return to the original path. Earlier projects load at zero. All twelve controls can be automated.
+
+- **Pressure** and note velocity choose a softer or louder take at key-down. Pressure continues to change brightness and level during a held note.
+- **Rise**, **Legato**, **Swell** and **Bow release** shape contact, connected entries, sustained movement and the recorded tail. Allow enough Amp Release for that tail.
+- **Pitch follow** reduces recorded pitch motion using a tuning measurement every 5 ms. Leave it down for the natural vibrato of the take. Raise it for a MIDI part with its own pitch curve. **Vibrato** adds more motion if required.
+- **Width** adjusts stereo ambience. **Warmth** and **Bow air** tilt the sound. Raise **Spectrum** with **Match Blend** and edit the Match partial levels to change the balance of the bow harmonics.
 
 ## FM layer on Electric Piano and Mallets
 
@@ -74,7 +85,10 @@ python tools/acoustic_pack.py Source/Recitals
 python tools/concert_drums.py --download --pack Source/ConcertDrums.mtg
 python tools/plucked_pack.py Source/Recitals
 python tools/section_pack.py Source/Recitals
+python tools/concert_strings.py Source/Recitals
 python tools/section_profiles.py
 ```
 
 The scripts verify files against the pinned Git tree blobs. Held-out entries are excluded when packing. The pitched MRC1 format uses a little-endian header with rate, voice count and layer count, followed by zero-terminated labels. Each layer carries a one-based voice index, key, velocity, flags, loop index, root frequency and the length of its embedded 32 kHz mono 16-bit FLAC. Keep the order of existing voice labels stable to preserve projects. The host fingerprint assets need recalibration when a playback model changes.
+
+Each MST1 stereo section has a little-endian sample rate and layer count. Each layer stores key, velocity, measured root frequency, loop start, loop end, release position and FLAC length, then the two-channel 32 kHz FLAC. Positions count sample frames. MST2 uses the same structure for solo violin. Between the FLAC length and each FLAC payload, it stores a 32-bit count and that many little-endian floating-point playback speed ratios at 5 ms intervals. Pitch Follow controls the amount of correction applied. The original MRC1 data remains available for project recall.

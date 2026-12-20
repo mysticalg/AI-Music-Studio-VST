@@ -1,11 +1,11 @@
 #pragma once
 
+#include "BowSpectrum.h"
 #include "Recital.h"
 #include "ToneMatch.h"
 
-// Three independent bowings, with pitch-aware selection of neighbouring
-// sample zones. The centre and sides move separately. All recordings are
-// from the built-in recital, even when following an imported performance.
+// Crossfade between three independent desks and the original microphone
+// pair. Both use built-in samples, even when following an audio import.
 namespace mutagen::adagio
 {
 struct Dial { const char *id, *name, *caption; float maximum, initial; };
@@ -19,7 +19,9 @@ inline constexpr Dial controls[] {
     { "ADVIB", "String Vibrato", "Vibrato", 100, 32 },
     { "ADWARM", "String Warmth", "Warmth", 100, 38 },
     { "ADFOLLOW", "Bow Spectrum", "Spectrum", 100, 0 },
-    { "ADAIR", "Bow Air", "Bow air", 100, 0 }
+    { "ADAIR", "Bow Air", "Bow air", 100, 0 },
+    { "ADSTAGE", "Concert Mics", "Concert mics", 100, 0 },
+    { "ADTAIL", "Bow Release", "Bow release", 100, 85 }
 };
 using Settings = std::array<float,std::size(controls)>;
 
@@ -85,6 +87,9 @@ struct BowFilter
 struct Voice
 {
     BowFilter colour,stereoColour;
+    concert::Voice hall;
+    concert::Spectrum spectrum;
+    float microphone=0,tail=0,stereoWidth=0;
     float fibre=0,airLow=0,air=0;
     std::array<recital::Voice,3> desks;
     // Six additional players follow the same editable timbre. Independent
@@ -101,7 +106,8 @@ struct Voice
     float midLow=0, sideLow=0, warmth=0, taper=0, attack=0;
     int step=0;
 
-    void start(const recital::Bank& bank,const Settings& p,int patch,int key,float touch,
+    void start(const recital::Bank& bank,const concert::Bank& stage,const Settings& p,
+               int patch,int key,float touch,
                float connected,double sampleRate) noexcept
     {
         *this=Voice{};
@@ -110,6 +116,11 @@ struct Voice
         join=connected;
         phase=std::fmod(key*.618034f,1.f)*tone::tau;
         const int section=patch>=1 && patch<=3 ? patch : key<53 ? 3 : key<63 ? 2 : 1;
+        hall.start(stage,section,key,touch,connected*p[2],sampleRate);
+        hall.spread=p[4];
+        microphone=stage.ready?p[10]:0.f;
+        tail=p[11];
+        stereoWidth=p[5];
         const auto& map=bank.patches[size_t(section-1)].keys;
         // Keep the original pitch even when the two outside desks read
         // different layers. Do not pull the outermost zone an octave away.
@@ -156,7 +167,8 @@ struct Voice
         taper=1.f-std::exp(-320.f/float(sampleRate));
     }
 
-    float play(float normal,const Settings& p,const tone::Bank& bank,tone::Voice& main,
+    float play(float normal,const Settings& p,const tone::Bank& bank,
+               concert::Analysis& work,tone::Voice& main,
                float age,float hz,float touch) noexcept
     {
         side=0;
@@ -188,16 +200,39 @@ struct Voice
         }
         step=(step+1)&31;
         attack+=taper*(gain-attack);
+        const float target=hall.centre.soft.src?p[10]:0.f;
+        microphone+=std::clamp(target-microphone,-taper*.2f,taper*.2f);
+        tail+=taper*(p[11]-tail);
+        const float mic=blend*microphone;
+        hall.spread+=taper*(p[4]-hall.spread);
+        concert::Stereo recorded;
+        if(mic>0.f || spectrum.primed)
+        {
+            // Read ahead from the embedded takes so the analysis window
+            // does not delay MIDI. There is no input recording to buffer.
+            if(!spectrum.primed)
+            {
+                for(int j=1;j<concert::Analysis::size;++j)
+                    spectrum.next(hall.play(hz,centre,left,right,-1.f,tail),
+                                  work,hz,bank,0.f,false);
+                spectrum.primed=true;
+            }
+            const auto v=hall.play(hz,centre,left,right,offAge,tail);
+            const float amount=p[8]*bank.level*std::min(1.f,age*(13.f+join*p[2]*17.f));
+            recorded=spectrum.next(v,work,hz,bank,amount,offAge>=0.f);
+        }
         const float delayed=.006f+p[4]*.038f;
         const float a=desks[0].render(0,hz*centre,1.f);
         const float b=age>=delayed ? desks[1].render(0,hz*left,1.f) : 0.f;
         const float c=age>=1.83f*delayed ? desks[2].render(0,hz*right,1.f) : 0.f;
-        const float raw=normal+blend*(.63f*a+.49f*(b+c)-normal);
-        const float lead=main.apply(bank,0.f,hz*(1.f+blend*(centre-1.f)),touch);
+        float raw=normal+blend*(.63f*a+.49f*(b+c)-normal);
+        float surround=.66f*(c-b);
+        // At full concert level Match is a filter on the actual players.
+        // No generated partials or synthetic attack enter either channel.
+        const float lead=mic<1.f?main.apply(bank,0.f,hz*(1.f+blend*(centre-1.f)),touch):0.f;
         float mid=raw*(1.f-main.blend)+lead;
-        const float surround=.66f*(c-b);
         float outer=(1.f-main.blend)*surround;
-        if(main.blend>0.f)
+        if(main.blend>0.f && mic<1.f)
         {
             const float divisi=blend*std::min(1.f,p[4]*2.3f);
             float sum=0,sideSum=0;
@@ -211,9 +246,10 @@ struct Voice
             mid+=(solo-1.f)*lead+std::sqrt((1.f-solo*solo)/6.f)*sum;
             outer+=.4082483f*sideSum;
         }
+        const float matched=main.blend;
         fibre+=taper*(p[8]-fibre);
         air+=taper*(p[9]-air);
-        if(fibre>.00005f && main.blend>0.f)
+        if(fibre>.00005f && matched>0.f && mic<1.f)
         {
             const float body=colour.process(raw,hz,bank,taper,step==1);
             const float gallery=stereoColour.process(surround,hz,bank,taper,step==1);
@@ -221,15 +257,23 @@ struct Voice
             // Crossing between decorrelated players otherwise dips in
             // level. Leave a floor for the natural bow and its rosin.
             const float gainMatch=1.f+2.6f*amount*(1.f-amount);
-            mid=gainMatch*(mid+amount*(body*main.blend+raw*(1.f-main.blend)-mid));
-            outer=gainMatch*(outer+amount*(gallery*main.blend+surround*(1.f-main.blend)-outer));
+            mid=gainMatch*(mid+amount*(body*matched+raw*(1.f-matched)-mid));
+            outer=gainMatch*(outer+amount*(gallery*matched+surround*(1.f-matched)-outer));
+        }
+        if(mic>0.f)
+        {
+            raw=raw*(1.f-mic)+recorded.mid*mic;
+            mid=mid*(1.f-mic)+recorded.mid*mic;
+            outer=outer*(1.f-mic)+recorded.side*mic;
         }
         airLow+=warmth*(raw-airLow);
         mid+=blend*air*(raw-airLow);
         midLow+=warmth*(mid-midLow);
         sideLow+=warmth*(outer-sideLow);
         const float tilt=p[7]*.9f;
-        side=blend*attack*1.24f*p[5]*(outer+tilt*(sideLow-outer));
+        stereoWidth+=taper*.20f*(p[5]-stereoWidth);
+        const float width=p[5]+mic*(stereoWidth-p[5]);
+        side=blend*attack*1.24f*width*(outer+tilt*(sideLow-outer));
         return (1.f+blend*(attack-1.f))*(mid+blend*tilt*(midLow-mid));
     }
 };

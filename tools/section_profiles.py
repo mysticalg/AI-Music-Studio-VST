@@ -11,6 +11,28 @@ source = Path(__file__).resolve().parents[1] / "Source"
 
 
 def samples(instrument):
+    if instrument == "Violin":
+        # Measure the stereo solo takes, skipping their tuning trajectories.
+        data = (source / "Recitals" / "AIViolin" / "Soloist.mtg").read_bytes()
+        if struct.unpack_from("<4sII", data) != (b"MST2", 32000, 22):
+            raise ValueError("Unexpected solo header")
+        offset = 12
+        for _ in range(22):
+            key, vel, root, start, end, tail, size, count = struct.unpack_from("<BBfIIIII", data, offset)
+            offset += 26
+            speed = np.frombuffer(data, dtype="<f4", offset=offset, count=count)
+            offset += count * 4
+            audio, rate = sf.read(io.BytesIO(data[offset:offset+size]), always_2d=True)
+            if (not 0 < key < 128 or not 0 < vel < 128 or not root > 0 or rate != 32000
+                    or not 0 < start < end <= tail < len(audio) or audio.shape[1] != 2
+                    or count != (len(audio)+159)//160 or not np.all((speed > .97) & (speed < 1.03))
+                    or not np.isfinite(audio).all()):
+                raise ValueError("Invalid stereo bow mapping")
+            yield 1, "Solo Violin", root, False, audio.mean(axis=1)
+            offset += size
+        if offset != len(data):
+            raise ValueError("Trailing solo data")
+        return
     blob = (source / "Recitals" / ("AI" + instrument) / "Recital.mtg").read_bytes()
     signature, rate, voices, layers = struct.unpack_from("<4sIII", blob)
     expected = (3, 58) if instrument == "Choir" else (6, 133)
@@ -65,7 +87,7 @@ def response(audio, root, short):
 
 def profiles():
     rows = ["// Measured by tools/section_profiles.py from the embedded banks."]
-    for instrument in ("Choir", "Strings"):
+    for instrument in ("Choir", "Strings", "Violin"):
         table = {}
         for patch, name, hz, short, y in samples(instrument):
             table.setdefault((patch, name), []).append(response(y, hz, short))
@@ -74,7 +96,7 @@ def profiles():
             features = np.median(examples, axis=0)
             levels = ",".join(str(int(round(v*100))) for v in features[:15])
             attack, hold, tail = features[-3:]
-            preset = "Mixed Choir" if instrument == "Choir" else "Chamber Ensemble"
+            preset = {"Choir": "Mixed Choir", "Strings": "Chamber Ensemble", "Violin": "Solo Legato"}[instrument]
             title = {"Ah short": "Short Ah", "Ah sustain": "Sustained Ah",
                      "Section spiccato": "Spiccato Section", "Section tremolo": "Tremolo Section"}.get(name, name)
             legato = instrument == "Strings" and patch <= 3
@@ -85,7 +107,9 @@ def profiles():
                 '            .04f,.07f,.04f,.03f,0.f,.23f,.4f);',
                 f'        v.back().recordings={len(examples)};',
             ]
-            if legato:
+            if instrument == "Violin":
+                rows.append('        v.back().soloVoice=.5f;')
+            elif legato:
                 rows.append(f'        v.back().adagioVoice={patch}.f/4.f;')
             elif instrument == "Choir":
                 rows.append(f'        v.back().recordedVoice={patch}.f/3.f;')

@@ -117,9 +117,12 @@ inline void setFingerprint (juce::AudioProcessorValueTreeState& state, const Pro
         values[0] = 16.f;
     }
    #endif
-   #if defined(MUTAGEN_RECORDED_VOICES) && (AIMS_INSTRUMENT_FLAVOR == 20 || AIMS_INSTRUMENT_FLAVOR == 12)
+   #if defined(MUTAGEN_RECORDED_VOICES) && (AIMS_INSTRUMENT_FLAVOR == 20 || AIMS_INSTRUMENT_FLAVOR == 12 || AIMS_INSTRUMENT_FLAVOR == 13)
    #if AIMS_INSTRUMENT_FLAVOR == 20
     const float selection = tone == nullptr ? 0.f : tone->recordedVoice;
+    constexpr auto* selector = "RECVOICE";
+   #elif AIMS_INSTRUMENT_FLAVOR == 13
+    const float selection = tone == nullptr ? 0.f : tone->soloVoice;
     constexpr auto* selector = "RECVOICE";
    #else
     const float selection = tone == nullptr ? 0.f : tone->bowing;
@@ -141,13 +144,20 @@ inline void setFingerprint (juce::AudioProcessorValueTreeState& state, const Pro
     if (desk > 0.f || state.getParameter ("ADBLEND")->getValue() > 0.f)
         selectVoice ("RECVOICE", desk);
     selectVoice ("ADBLEND", desk > 0.f ? 1.f : 0.f);
+    selectVoice ("ADSTAGE", desk > 0.f ? 1.f : 0.f);
     if (desk > 0.f)
     {
         selectVoice ("RECMIX", 1.f);
         values[0] = 0.f;
     }
    #endif
+   #if AIMS_INSTRUMENT_FLAVOR == 13
+    if (selection > 0.f || state.getParameter ("ADBLEND")->getValue() > 0.f)
+        selectVoice (selector, selection);
+    selectVoice ("ADBLEND", selection > 0.f ? 1.f : 0.f);
+   #else
     selectVoice (selector, selection);
+   #endif
     if (selection > 0.f)
     {
         values[0] = 0.f;

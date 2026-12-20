@@ -1269,14 +1269,15 @@ private:
         auto& gate=movement.group ("Rhythm gate");
         gate.add ("RHYTHMGATE_RATE","Rate");gate.add ("RHYTHMGATE_DEPTH","Depth");
        #if AIMS_ADAGIO
-        auto& adagioPage = page ("Adagio");
+        auto& adagioPage = page (AIMS_INSTRUMENT_FLAVOR == 13 ? "Solo bow" : "Adagio");
         for (size_t first : { 0u, 4u })
         {
             adagioPage.row (1);
-            auto& row = adagioPage.group (first ? "Players and stage" : "Bow and phrasing");
-            for (size_t i = first; i < first + 5; ++i)
+            auto& row = adagioPage.group (first ? (AIMS_INSTRUMENT_FLAVOR == 13 ? "Pitch and tone" : "Players and stage")
+                                                 : "Bow and phrasing");
+            for (size_t i = first; i < first + 6; ++i)
             {
-                const auto index = i == first + 4 ? (first ? 9u : 8u) : i;
+                const auto index = i < first + 4 ? i : 8u + 2u * (i-first-4u) + (first ? 1u : 0u);
                 const auto& spec = mutagen::adagio::controls[index];
                 row.add (spec.id, spec.caption);
             }

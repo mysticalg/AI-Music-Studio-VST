@@ -3963,7 +3963,7 @@ void AdvancedVSTiAudioProcessor::startVoiceForMidiNote (int midiNote, float velo
             else if (neighbour.desk.offAge >= 0.f)
                 joined = juce::jmax (joined, 1.f - neighbour.desk.offAge / .095f);
         }
-    voice.desk.start (performer, renderParams.adagio, renderParams.recording, midiNote, velocity,
+    voice.desk.start (performer, stage, renderParams.adagio, renderParams.recording, midiNote, velocity,
                       joined, currentSampleRate);
    #endif
    #endif
@@ -5965,7 +5965,7 @@ float AdvancedVSTiAudioProcessor::renderVoiceSample (VoiceState& voice, SampleMo
     if constexpr (! isDrumFlavor())
     {
        #if AIMS_ADAGIO
-        s = voice.desk.play (s, params.adagio, matching, voice.matchVoice, voice.noteAge, baseHz, voice.velocity);
+        s = voice.desk.play (s, params.adagio, matching, bowAnalysis, voice.matchVoice, voice.noteAge, baseHz, voice.velocity);
        #else
         s = voice.matchVoice.apply (matching, s, baseHz, voice.velocity);
        #endif
@@ -6017,6 +6017,8 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
     // existing projects cannot be remapped to the wrong section.
     const int bow = paramIndex (apvts, "SECBOW");
     if (bow > 0) renderParams.recording = 4 + bow;
+   #endif
+   #if AIMS_ADAGIO
     for (size_t i = 0; i < renderParams.adagio.size(); ++i)
     {
         const auto& dial = mutagen::adagio::controls[i];
@@ -7194,7 +7196,6 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
                 restoredState.addChild (param, -1, nullptr);
             }
        #endif
-       #if AIMS_INSTRUMENT_FLAVOR == 12
        #if AIMS_ADAGIO
         for (const auto& spec : mutagen::adagio::controls)
             if (! restoredState.getChildWithProperty ("id", spec.id).isValid())
@@ -7205,6 +7206,7 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
                 restoredState.addChild (param, -1, nullptr);
             }
        #endif
+       #if AIMS_INSTRUMENT_FLAVOR == 12
         if (! restoredState.getChildWithProperty ("id", "SECBOW").isValid())
         {
             juce::ValueTree bow ("PARAM");
@@ -8410,6 +8412,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
    #elif AIMS_INSTRUMENT_FLAVOR == 12 && defined(MUTAGEN_RECORDED_VOICES)
     params.push_back (std::make_unique<juce::AudioParameterChoice> ("SECBOW", "Section Bowing",
         juce::StringArray { "As played", "Spiccato", "Tremolo" }, 0));
+   #endif
+   #if AIMS_ADAGIO
     for (const auto& spec : mutagen::adagio::controls)
         params.push_back (std::make_unique<juce::AudioParameterFloat> (spec.id, spec.name, 0.f,
                                                                        spec.maximum, spec.initial));
