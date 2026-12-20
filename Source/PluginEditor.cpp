@@ -1195,11 +1195,15 @@ private:
         const bool strings = name == "String Synth";
         tone.row (68);
         const bool secondMenu = name == "Sampler" || p.apvts.getParameter ("RECVOICE") != nullptr;
-        auto& source=tone.group ("", secondMenu ? 6 : 4);
-        if (acoustic) source.add ("SAMPLEBANK","Source");
+        const bool hasBowing = p.apvts.getParameter ("SECBOW") != nullptr;
+        auto& source=tone.group ("", hasBowing ? 12 : secondMenu ? 6 : 4);
+        if (acoustic) source.add ("SAMPLEBANK","Source",hasBowing ? 1.38f : 1.f);
         else source.add ("OSCTYPE","Oscillator");
        #if defined(MUTAGEN_RECORDED_VOICES)
         source.add ("RECVOICE","Recorded voice",1.33f);
+       #if AIMS_INSTRUMENT_FLAVOR == 12
+        source.add ("SECBOW","Bowing",.96f);
+       #endif
        #endif
         if (name == "Sampler") source.add ("SESSIONVOICE","Session",1.12f);
         if (pad || strings) source.add ("OSC2TYPE","Oscillator 2");

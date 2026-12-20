@@ -117,6 +117,32 @@ inline void setFingerprint (juce::AudioProcessorValueTreeState& state, const Pro
         values[0] = 16.f;
     }
    #endif
+   #if defined(MUTAGEN_RECORDED_VOICES) && (AIMS_INSTRUMENT_FLAVOR == 20 || AIMS_INSTRUMENT_FLAVOR == 12)
+   #if AIMS_INSTRUMENT_FLAVOR == 20
+    const float selection = tone == nullptr ? 0.f : tone->recordedVoice;
+    constexpr auto* selector = "RECVOICE";
+   #else
+    const float selection = tone == nullptr ? 0.f : tone->bowing;
+    constexpr auto* selector = "SECBOW";
+   #endif
+    const auto selectVoice = [&] (const char* id, float value)
+    {
+        if (auto* param = state.getParameter (id); param != nullptr && param->getValue() != value)
+        {
+            param->beginChangeGesture();
+            param->setValueNotifyingHost (value);
+            param->endChangeGesture();
+        }
+    };
+    // Reset the performance selected by a recorded fingerprint when
+    // returning to a synthetic one, including Reset Match controls.
+    selectVoice (selector, selection);
+    if (selection > 0.f)
+    {
+        values[0] = 0.f;
+        selectVoice ("RECMIX", 1.f);
+    }
+   #endif
     // Send ordinary edits to the host. Its project snapshot remains
     // self-contained even if a personal tone is later renamed or moved.
     for (size_t i = 0; i < numControls; ++i)

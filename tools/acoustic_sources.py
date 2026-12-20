@@ -187,10 +187,12 @@ def fetch(e):
     for i in range(3):
         try:
             url = (
-                "https://raw.githubusercontent.com/sgossner/"
+                "https://raw.githubusercontent.com/"
+                + e.get("owner", "sgossner")
+                + "/"
                 + e["repo"]
                 + "/"
-                + sources[e["repo"]]
+                + (e.get("revision") or sources[e["repo"]])
                 + "/"
                 + urllib.parse.quote(e["path"])
             )

@@ -32,7 +32,9 @@ cmake --build build-studio --config Release --parallel 3
 ```
 
 The [recorded voices](tools/Recitals.md) include multiple pianos, organ
-registrations, basses, guitars, strings and winds. **Match** loads a tone
+registrations, basses, guitars, strings, winds and sung vowels. Choose
+spiccato or tremolo under **Bowing** in Strings. In Choir, blend a recorded
+short, sustained or layered Ah with the model. **Match** loads a tone
 fingerprint from a solo import. **Response** adjusts articulation and
 dynamics. **Harmonics** changes the spectrum relative to the played pitch.
 The recordings and drum banks are checked in. No sample download is required.

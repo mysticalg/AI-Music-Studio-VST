@@ -128,7 +128,7 @@ def corrected(e):
     if e["family"] == "HeldOut" and e["name"] == "Organ":
         shift = 12
     key = e["key"] + shift
-    correction = e["cents"] if abs(e["cents"]) < 31 else 0.0
+    correction = e["cents"] if abs(e["cents"]) < (86 if e["family"] == "Choir" else 31) else 0.0
     return key, correction
 
 
@@ -162,7 +162,11 @@ def record(e):
     family = e["family"]
     struck = family in ("Piano", "ElectricPiano", "Mallets", "Harp", "CleanGuitar", "BassGuitar") or e[
         "name"
-    ] in ("Pizzicato Bass", "Plucked Section", "Pizzicato")
+    ] in ("Pizzicato Bass", "Plucked Section", "Pizzicato", "Ah short", "Section spiccato")
+    return pack(e["bank"], key, e["layer"], cents, family, struck, y, duration)
+
+
+def pack(bank, key, layer, cents, family, struck, y, duration):
     if struck:
         n = min(
             len(y),
@@ -189,7 +193,7 @@ def record(e):
         data = buf.getvalue()
     rootHz = hz(key + cents * 0.01)
     return struct.pack(
-        "<BBBBIfI", e["bank"], key, e["layer"], int(struck), loop, rootHz, len(data)
+        "<BBBBIfI", bank, key, layer, int(struck), loop, rootHz, len(data)
     ) + data, corr
 
 

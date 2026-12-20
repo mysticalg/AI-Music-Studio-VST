@@ -21,6 +21,8 @@ struct Profile
     float decay = 0, damping = 0, strike = 0, air = 0, stretch = 0, beating = 0;
     float touch = 0, keyTilt = .5f;
     float choirDepth = 0, vowel = 0;
+    float recordedVoice = 0, bowing = 0;
+    int recordings = 0;
     std::array<Mode,4> modes{{{1.5f,0.f},{2.71f,0.f},{5.42f,0.f},{8.93f,0.f}}};
 };
 
@@ -197,6 +199,7 @@ inline const std::vector<Reference>& references()
         add("Chime Bars","AI Mallets","Concert Vibraphone",{0,100,2,1,23,1,0,0,1},
             3,.51f,409,.33f,.67f,.16f,.009f,0,.07f,.64f);
         v.back().modes[0]={10.45f,.23f};
+       #include "SectionProfiles.inc"
         return v;
     }();
     return entries;

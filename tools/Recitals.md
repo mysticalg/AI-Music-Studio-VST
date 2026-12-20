@@ -9,11 +9,13 @@ A project can keep its instrument preset, add a different recorded source, shape
 3. Use **Response** for decay, damping, beating, hammer or pick attack, breath or bow noise, touch and key tracking. Four additional modes have independent frequency ratios and levels for partials between the integer harmonics.
 4. Use **Harmonics** to boost or cut selected overtones of the current sound. Twelve filters follow each MIDI note. The bandwidth, amount, rise time and tilt controls shape how strongly they act. Lower the amount to hear the original tone again.
 
-Match and Harmonics start neutral. A recording is selected separately. The edits can also be animated by the host. Clean Guitar has its own editor and performance model in the host repository. It uses the guitar bank and the harmonic filters there. The pad instruments use per-pad and drum controls.
+On Strings, **Bowing** selects a short spiccato or a sustained tremolo. **As played** restores the previous voice selection. On Choir, the short and sustained Ah voices use single performances. Choral Ah layers four recordings of one singer, with independent pitch and time adjustments. All three use the same vowel. Try blending the model with the recordings for other colours.
+
+Match and Harmonics start neutral. The five recorded performance fingerprints select their matching articulation on Strings or Choir and start at full recorded mix. Switching back to a modelled fingerprint or resetting Match clears this articulation. The host can automate these edits. Clean Guitar has its own editor and performance model in the host repository. It uses the guitar bank and the harmonic filters there. The pad instruments use per-pad and drum controls.
 
 ## Banks
 
-The 41 recorded voices contain 890 pitched samples. The instrument finds the closest recorded key, compensates measured pitch and blends available dynamics by velocity. Decaying notes play through their tails. Sustained notes use individually selected loops. The shared, immutable bank decodes outside note playback.
+The 46 recorded voices across 15 instruments contain 991 pitched samples, including 16 layered choral notes. The instrument finds the closest recorded key, compensates measured pitch and blends available dynamics by velocity. Decaying notes play through their tails. Sustained notes use individually selected loops. The shared, immutable bank decodes outside note playback.
 
 | Instrument | Recorded voices | Samples |
 | --- | --- | ---: |
@@ -23,7 +25,8 @@ The 41 recorded voices contain 890 pitched samples. The instrument finds the clo
 | Clean Guitar | Nylon strings, Steel strings, Electric bridge | 124 |
 | Bass Guitar | Fingered electric, Picked electric | 25 |
 | Upright Bass | Pizzicato Bass, Bowed Bass | 33 |
-| Strings | Violin Section, Viola Section, Cello Section, Plucked Section | 90 |
+| Strings | Violin Section, Viola Section, Cello Section, Plucked Section, Section spiccato, Section tremolo | 133 |
+| Choir | Ah sustain, Ah short, Choral Ah | 58 |
 | Violin | Solo Bow, Pizzicato | 39 |
 | Brass | Natural Trumpet, Muted Trumpet, Tenor Trombone, French Horn, Tuba | 83 |
 | Flute | Silver Flute, Flute Vibrato, Piccolo | 34 |
@@ -39,6 +42,7 @@ Concert Percussion adds 82 takes across 23 pads, including orchestral bass drums
 These banks use recordings released under [CC0](https://creativecommons.org/publicdomain/zero/1.0/). Sources are credited for provenance. The banks contain selections edited for pitch, onset, level, duration and playback.
 
 * [Versilian Community Sample Library](https://github.com/sgossner/VCSL) by Versilian Studios and contributors and [Versilian Studios Chamber Orchestra 2 Community Edition](https://github.com/sgossner/VSCO-2-CE) supply the keyboards, orchestral and percussion samples.
+* The additional string articulations use [VSCO spiccato and tremolo recordings](https://github.com/sgossner/VSCO-2-CE/tree/440300901dfe9275fd84e0b7763af1f8443ae62e). [Karoryfer Samples](https://github.com/sfzinstruments/legato_vocal_tutorial/tree/fac6461ee4c7f498b23246eced644616fa58d2ec) supplies the sustained and short sung vowels and the source material for the layered version.
 * [Meta Open Sound](https://github.com/facebookincubator/Meta-open-sound) supplies acoustic nylon and steel guitars.
 * [FreePats FSBS direct](https://github.com/freepats/electric-guitar-FSBS-direct) supplies the clean electric bridge. [FreePats Electric Bass YR](https://github.com/freepats/electric-bass-YR) by Andrea Biasior supplies Yamaha RBX fingered and picked bass.
 
@@ -52,6 +56,8 @@ python tools/acoustic_pack.py
 python tools/acoustic_pack.py Source/Recitals
 python tools/concert_drums.py --download --pack Source/ConcertDrums.mtg
 python tools/plucked_pack.py Source/Recitals
+python tools/section_pack.py Source/Recitals
+python tools/section_profiles.py
 ```
 
 The scripts verify files against the pinned Git tree blobs. Held-out entries are excluded when packing. The pitched MRC1 format uses a little-endian header with rate, voice count and layer count, followed by zero-terminated labels. Each layer carries a one-based voice index, key, velocity, flags, loop index, root frequency and the length of its embedded 32 kHz mono 16-bit FLAC. Keep the order of existing voice labels stable to preserve projects. The host fingerprint assets need recalibration when a playback model changes.

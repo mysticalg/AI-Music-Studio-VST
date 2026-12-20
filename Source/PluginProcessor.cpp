@@ -5977,6 +5977,13 @@ void AdvancedVSTiAudioProcessor::updateRenderParameters()
 {
    #if defined(MUTAGEN_RECORDED_VOICES)
     renderParams.recording = paramIndex (apvts, "RECVOICE");
+   #if AIMS_INSTRUMENT_FLAVOR == 12
+    // The first four recorded strings retain their original menu indices.
+    // Bowing is a separate override so normalised voice automation from
+    // existing projects cannot be remapped to the wrong section.
+    const int bow = paramIndex (apvts, "SECBOW");
+    if (bow > 0) renderParams.recording = 4 + bow;
+   #endif
     renderParams.recordedMix = .01f * paramValue (apvts, "RECMIX");
    #endif
     renderParams.oscType = static_cast<OscType> (paramIndex (apvts, "OSCTYPE"));
@@ -7089,6 +7096,15 @@ void AdvancedVSTiAudioProcessor::setStateInformation (const void* data, int size
     if (xmlState != nullptr && xmlState->hasTagName (apvts.state.getType()))
     {
         auto restoredState = juce::ValueTree::fromXml (*xmlState);
+       #if AIMS_INSTRUMENT_FLAVOR == 12
+        if (! restoredState.getChildWithProperty ("id", "SECBOW").isValid())
+        {
+            juce::ValueTree bow ("PARAM");
+            bow.setProperty ("id", "SECBOW", nullptr);
+            bow.setProperty ("value", 0.f, nullptr);
+            restoredState.addChild (bow, -1, nullptr);
+        }
+       #endif
        #if AIMS_INSTRUMENT_FLAVOR == 20
         // Loading a legacy project into a previously edited instance
         // must restore the original two-voice sound.
@@ -8260,16 +8276,32 @@ juce::AudioProcessorValueTreeState::ParameterLayout AdvancedVSTiAudioProcessor::
             params.push_back (std::make_unique<juce::AudioParameterFloat> (spec.id, spec.name,
                                 spec.minimum, spec.maximum, spec.initial));
    #if defined(MUTAGEN_RECORDED_VOICES)
-    // Appended controls leave every existing program and automation index intact.
-    params.push_back (std::make_unique<juce::AudioParameterChoice> ("RECVOICE", "Recorded Voice",
-                        mutagen::recital::Bank::shared().names, 0));
-    params.push_back (std::make_unique<juce::AudioParameterFloat> ("RECMIX", "Recorded Mix", 0.f, 100.f, 100.f));
+    auto addRecordedControls = [&]
+    {
+        auto names = mutagen::recital::Bank::shared().names;
+       #if AIMS_INSTRUMENT_FLAVOR == 12
+        if (names.size() > 5) names.removeRange (5, names.size() - 5);
+       #endif
+        params.push_back (std::make_unique<juce::AudioParameterChoice> ("RECVOICE", "Recorded Voice", names, 0));
+        params.push_back (std::make_unique<juce::AudioParameterFloat> ("RECMIX", "Recorded Mix", 0.f, 100.f, 100.f));
+    };
+    // The choir gained recordings after its depth and harmonic controls.
+    // Keep the exact order used by earlier hosts for every instrument.
+   #if AIMS_INSTRUMENT_FLAVOR != 20
+    addRecordedControls();
+   #endif
    #endif
     if constexpr (! isDrumFlavor())
         for (const auto& spec : mutagen::harmonic::controls)
             params.push_back (mutagen::harmonic::parameter (spec));
    #if AIMS_INSTRUMENT_FLAVOR == 20
     params.push_back (std::make_unique<juce::AudioParameterFloat> ("ACDEPTH", "Choir Depth", 0.f, 100.f, 0.f));
+   #if defined(MUTAGEN_RECORDED_VOICES)
+    addRecordedControls();
+   #endif
+   #elif AIMS_INSTRUMENT_FLAVOR == 12 && defined(MUTAGEN_RECORDED_VOICES)
+    params.push_back (std::make_unique<juce::AudioParameterChoice> ("SECBOW", "Section Bowing",
+        juce::StringArray { "As played", "Spiccato", "Tremolo" }, 0));
    #endif
     if constexpr (buildFlavor() == InstrumentFlavor::vec1DrumPad)
         for (int pad=mutagen::percussion::first; pad<=mutagen::percussion::last; ++pad)

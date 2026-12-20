@@ -54,6 +54,8 @@ inline juce::Result readProfile (const juce::File& file, Profile& f, juce::var& 
     f.keyTilt = value (data["key_tilt"]);
     f.choirDepth = data.hasProperty ("choir_depth") ? value (data["choir_depth"]) : 0.f;
     f.vowel = data.hasProperty ("vowel") ? value (data["vowel"]) : 0.f;
+    f.recordedVoice = data.hasProperty ("recorded_voice") ? value (data["recorded_voice"]) : 0.f;
+    f.bowing = data.hasProperty ("section_bowing") ? value (data["section_bowing"]) : 0.f;
     f.modes = Profile{}.modes;
     if (data.hasProperty ("resonances"))
     {
